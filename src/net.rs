@@ -260,7 +260,7 @@ impl Lan {
     fn listen(&mut self, mobile: bool) {
         let Some(sock) = self.sock.as_ref() else { return };
         for (kind, data, addr) in recv(sock) {
-            if self.addr.is_some_and(|a| a != addr) {
+            if self.addr.map_or(false, |a| a != addr) {
                 continue;
             }
             if kind == b'W' {
@@ -426,7 +426,7 @@ impl Lan {
         text_c(&self.status, w / 2.0, h * 0.94, h * 0.035, ORANGE);
         button(back, "KEMBALI");
         let tap = tap_pos();
-        let hit = |r: Rect| tap.is_some_and(|p| r.contains(p));
+        let hit = |r: Rect| tap.map_or(false, |p| r.contains(p));
         if hit(back) || is_key_pressed(KeyCode::Escape) {
             self.leave(mobile);
             return true;
