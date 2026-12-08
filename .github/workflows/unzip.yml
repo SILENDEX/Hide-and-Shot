@@ -1,0 +1,69 @@
+name: Unzip upload
+
+# Upload file .zip ke repo (lewat web/HP) -> workflow ini mengekstrak isinya
+# ke root repo, lalu menghapus file zip-nya dan commit otomatis.
+
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path file zip (kosongkan = semua zip di repo)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+        run: |
+          set -e
+          LIST="$RUNNER_TEMP/zips.txt"
+          if [ -n "$ZIP_INPUT" ]; then
+            echo "$ZIP_INPUT" > "$LIST"
+          else
+            git ls-files '*.zip' > "$LIST"
+          fi
+          if [ ! -s "$LIST" ]; then echo "Tidak ada file zip."; exit 0; fi
+
+          while IFS= read -r z; do
+            [ -f "$z" ] || continue
+            echo "== Mengekstrak: $z"
+            TMP=$(mktemp -d)
+            unzip -q -o "$z" -d "$TMP"
+            rm -rf "$TMP/__MACOSX"
+            # GITHUB_TOKEN tidak boleh mengubah .github/workflows, jadi dilewati
+            if [ -d "$TMP/.github" ]; then echo "Lewati .github (tambahkan manual)"; rm -rf "$TMP/.github"; fi
+            # kalau isinya satu folder saja, pakai isi folder itu sebagai root
+            COUNT=$(find "$TMP" -mindepth 1 -maxdepth 1 | wc -l)
+            SRC="$TMP"
+            if [ "$COUNT" -eq 1 ] && [ -d "$(find "$TMP" -mindepth 1 -maxdepth 1)" ]; then
+              SRC="$(find "$TMP" -mindepth 1 -maxdepth 1)"
+              rm -rf "$SRC/.github"
+            fi
+            cp -a "$SRC"/. ./
+            git rm -f -q "$z" || rm -f "$z"
+            rm -rf "$TMP"
+          done < "$LIST"
+
+      - name: Commit & push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan."
+          else
+            git commit -m "Unzip upload otomatis"
+            git push
+          fi
