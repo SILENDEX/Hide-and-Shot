@@ -1,0 +1,571 @@
+// Multiplayer LAN (UDP). Perangkat pembuat game menjalankan simulasi; yang lain
+// mengirim input dan menerima snapshot. Kursi kosong dimainkan bot.
+use super::*;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Instant;
+
+const PORT: u16 = 47777;
+const MAGIC: &[u8] = b"HS1";
+
+struct Rd<'a>(&'a [u8]);
+impl Rd<'_> {
+    fn u8(&mut self) -> u8 {
+        let Some((&a, rest)) = self.0.split_first() else { return 0 };
+        self.0 = rest;
+        a
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes([self.u8(), self.u8(), self.u8(), self.u8()])
+    }
+    fn f(&mut self) -> f32 {
+        f32::from_bits(self.u32())
+    }
+    fn v(&mut self) -> Vec2 {
+        vec2(self.f(), self.f())
+    }
+    fn floor(&mut self) -> usize {
+        (self.u8() as usize).min(FLOORS - 1)
+    }
+}
+fn pf(b: &mut Vec<u8>, x: &[f32]) {
+    for v in x {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+}
+fn packet(kind: u8) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    b.push(kind);
+    b
+}
+fn recv(sock: &UdpSocket) -> Vec<(u8, Vec<u8>, SocketAddr)> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 2048];
+    for _ in 0..256 {
+        match sock.recv_from(&mut buf) {
+            Ok((n, a)) if n >= 4 && &buf[..3] == MAGIC => out.push((buf[3], buf[4..n].to_vec(), a)),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => {}
+        }
+    }
+    out
+}
+fn open(port: u16) -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind(("0.0.0.0", port))?;
+    s.set_nonblocking(true)?;
+    s.set_broadcast(true)?;
+    Ok(s)
+}
+fn local_ip() -> Option<Ipv4Addr> {
+    for to in ["192.168.255.255:9", "10.255.255.255:9", "172.31.255.255:9"] {
+        let Ok(s) = open(0) else { return None };
+        if s.connect(to).is_ok() {
+            if let Ok(SocketAddr::V4(a)) = s.local_addr() {
+                if a.ip().is_private() {
+                    return Some(*a.ip());
+                }
+            }
+        }
+    }
+    None
+}
+fn grab(on: bool, mobile: bool) {
+    if !mobile {
+        set_cursor_grab(on);
+        show_mouse(!on);
+    }
+}
+
+struct Peer {
+    addr: SocketAddr,
+    pid: usize,
+    seen: Instant,
+    inp: Input,
+    yaw: Option<f32>,
+    fire: u8,
+    reload: u8,
+}
+
+#[derive(PartialEq)]
+enum Screen {
+    Choose,
+    Lobby,
+    Search,
+    Play,
+}
+
+pub struct Lan {
+    screen: Screen,
+    server: bool,
+    sock: Option<UdpSocket>,
+    peers: Vec<Peer>,
+    game: Option<Game>,
+    role: Role,
+    n: usize,
+    seed: u32,
+    tick: u32,
+    pid: usize,
+    addr: Option<SocketAddr>,
+    seen: Instant,
+    sent: Instant,
+    swept: Instant,
+    yaw: f32,
+    fire: u8,
+    reload: u8,
+    status: String,
+}
+
+impl Lan {
+    pub fn new(role: Role, n: usize) -> Lan {
+        let now = Instant::now();
+        Lan {
+            screen: Screen::Choose,
+            server: false,
+            sock: None,
+            peers: Vec::new(),
+            game: None,
+            role,
+            n,
+            seed: 0,
+            tick: 0,
+            pid: 0,
+            addr: None,
+            seen: now,
+            sent: now,
+            swept: now,
+            yaw: 0.0,
+            fire: 0,
+            reload: 0,
+            status: String::new(),
+        }
+    }
+
+    fn start(&mut self, server: bool) {
+        match open(if server { PORT } else { 0 }) {
+            Ok(s) => {
+                self.sock = Some(s);
+                self.server = server;
+                self.screen = if server { Screen::Lobby } else { Screen::Search };
+                self.status.clear();
+            }
+            Err(e) => self.status = format!("Gagal membuka jaringan: {}", e),
+        }
+    }
+
+    // ---------------- server
+
+    fn serve(&mut self) {
+        let Some(sock) = self.sock.as_ref() else { return };
+        let mine = if self.role == Role::Host { 0 } else { 1 };
+        for (kind, data, addr) in recv(sock) {
+            let mut idx = self.peers.iter().position(|p| p.addr == addr);
+            if idx.is_none() && kind == b'J' {
+                let free = (0..=self.n).find(|&i| i != mine && self.peers.iter().all(|p| p.pid != i));
+                if let Some(pid) = free {
+                    idx = Some(self.peers.len());
+                    self.peers.push(Peer {
+                        addr,
+                        pid,
+                        seen: Instant::now(),
+                        inp: Input::default(),
+                        yaw: None,
+                        fire: 0,
+                        reload: 0,
+                    });
+                }
+            }
+            let Some(i) = idx else { continue };
+            let p = &mut self.peers[i];
+            p.seen = Instant::now();
+            if kind == b'B' {
+                // ditandai kedaluwarsa, dibuang di bawah
+                p.addr = SocketAddr::from(([0, 0, 0, 0], 0));
+            } else if kind == b'I' {
+                let mut r = Rd(&data);
+                p.yaw = Some(r.f());
+                p.inp.mv = r.v().clamp_length_max(1.0);
+                let flags = r.u8();
+                p.inp.run = flags & 1 != 0;
+                p.inp.feel = flags & 2 != 0;
+                let (fire, reload) = (r.u8(), r.u8());
+                p.inp.fire |= fire != p.fire;
+                p.inp.reload |= reload != p.reload;
+                p.fire = fire;
+                p.reload = reload;
+            } else if kind == b'J' && self.screen == Screen::Lobby {
+                let mut b = packet(b'W');
+                b.push(p.pid as u8);
+                let _ = sock.send_to(&b, addr);
+            }
+        }
+        let game = &mut self.game;
+        self.peers.retain(|p| {
+            let keep = p.addr.port() != 0 && p.seen.elapsed().as_secs() < 5;
+            if !keep {
+                if let Some(g) = game.as_mut() {
+                    g.set_human(p.pid, false);
+                }
+            }
+            keep
+        });
+    }
+
+    fn begin(&mut self, mobile: bool) {
+        self.seed = macroquad::miniquad::date::now() as u32;
+        rand::srand(self.seed as u64);
+        let mut g = Game::new(self.role, self.n);
+        for p in &self.peers {
+            g.set_human(p.pid, true);
+        }
+        self.game = Some(g);
+        self.screen = Screen::Play;
+        grab(true, mobile);
+    }
+
+    fn host_step(&mut self, dt: f32, inp: &Input) {
+        let Some(g) = self.game.as_mut() else { return };
+        for p in self.peers.iter_mut() {
+            g.set_human(p.pid, true);
+            if let Some(y) = p.yaw {
+                if p.pid == 0 {
+                    g.host.yaw = y;
+                } else {
+                    g.thieves[p.pid - 1].yaw = y;
+                }
+            }
+            g.inputs[p.pid] = p.inp;
+            p.inp.fire = false;
+            p.inp.reload = false;
+        }
+        g.update(dt, inp);
+        self.tick += 1;
+        let mut b = packet(b'S');
+        b.extend_from_slice(&self.seed.to_le_bytes());
+        b.extend_from_slice(&self.tick.to_le_bytes());
+        b.push(self.n as u8);
+        g.write(&mut b);
+        g.events.clear();
+        if let Some(sock) = self.sock.as_ref() {
+            for p in &self.peers {
+                let mut m = b.clone();
+                m.push(p.pid as u8);
+                let _ = sock.send_to(&m, p.addr);
+            }
+        }
+    }
+
+    // ---------------- klien
+
+    fn listen(&mut self, mobile: bool) {
+        let Some(sock) = self.sock.as_ref() else { return };
+        for (kind, data, addr) in recv(sock) {
+            if self.addr.is_some_and(|a| a != addr) {
+                continue;
+            }
+            if kind == b'W' {
+                self.addr = Some(addr);
+                self.seen = Instant::now();
+                self.pid = Rd(&data).u8() as usize;
+            } else if kind == b'S' && data.len() > 10 {
+                self.addr = Some(addr);
+                self.seen = Instant::now();
+                let mut r = Rd(&data[..data.len() - 1]);
+                let (seed, tick, n) = (r.u32(), r.u32(), r.u8() as usize);
+                let pid = (data[data.len() - 1] as usize).min(n.min(10));
+                let fresh = self.game.is_none() || seed != self.seed;
+                if !fresh && tick <= self.tick {
+                    continue;
+                }
+                if fresh {
+                    rand::srand(seed as u64);
+                    let role = if pid == 0 { Role::Host } else { Role::Thief };
+                    let mut g = Game::new(role, n);
+                    g.local = pid;
+                    self.game = Some(g);
+                    self.pid = pid;
+                    self.seed = seed;
+                    self.screen = Screen::Play;
+                    grab(true, mobile);
+                }
+                self.tick = tick;
+                if let Some(g) = self.game.as_mut() {
+                    g.read(&mut r);
+                    if fresh {
+                        self.yaw = if pid == 0 { g.host.yaw } else { g.thieves[pid - 1].yaw };
+                    }
+                }
+            }
+        }
+    }
+
+    fn search(&mut self) {
+        let Some(sock) = self.sock.as_ref() else { return };
+        if self.sent.elapsed().as_millis() < 500 {
+            return;
+        }
+        self.sent = Instant::now();
+        let b = packet(b'J');
+        if let Some(a) = self.addr {
+            let _ = sock.send_to(&b, a);
+            return;
+        }
+        let _ = sock.send_to(&b, (Ipv4Addr::BROADCAST, PORT));
+        // cadangan bila broadcast diblokir: sapu seluruh subnet /24
+        if self.swept.elapsed().as_secs() >= 2 {
+            self.swept = Instant::now();
+            if let Some(ip) = local_ip() {
+                let o = ip.octets();
+                for i in 1..255u8 {
+                    let _ = sock.send_to(&b, (Ipv4Addr::new(o[0], o[1], o[2], i), PORT));
+                }
+            }
+        }
+    }
+
+    fn client_step(&mut self, dt: f32, inp: &Input) {
+        let Some(g) = self.game.as_mut() else { return };
+        self.yaw += inp.look.x;
+        g.pitch = (g.pitch + inp.look.y).clamp(-1.3, 1.3);
+        if self.pid == 0 {
+            g.host.yaw = self.yaw;
+            g.host.feel = inp.feel;
+        } else {
+            g.thieves[self.pid - 1].yaw = self.yaw;
+        }
+        self.fire = self.fire.wrapping_add(inp.fire as u8);
+        self.reload = self.reload.wrapping_add(inp.reload as u8);
+        g.msg_t -= dt;
+        g.fade = (g.fade - dt * 2.5).max(0.0);
+        for it in g.items.iter_mut() {
+            it.phase += dt;
+        }
+        for t in g.thieves.iter_mut() {
+            if !t.alive {
+                t.dead_t += dt;
+            }
+        }
+        if g.state != State::Playing {
+            g.end_t += dt;
+        }
+        let mut b = packet(b'I');
+        pf(&mut b, &[self.yaw, inp.mv.x, inp.mv.y]);
+        b.extend_from_slice(&[inp.run as u8 | (inp.feel as u8) << 1, self.fire, self.reload]);
+        if let (Some(s), Some(a)) = (self.sock.as_ref(), self.addr) {
+            let _ = s.send_to(&b, a);
+        }
+    }
+
+    fn leave(&self, mobile: bool) {
+        if let (false, Some(s), Some(a)) = (self.server, self.sock.as_ref(), self.addr) {
+            let _ = s.send_to(&packet(b'B'), a);
+        }
+        grab(false, mobile);
+    }
+
+    // ---------------- satu frame; true = kembali ke menu utama
+
+    pub fn frame(&mut self, dt: f32, mobile: bool, ts: &mut Touchy, last: &mut Vec2, sounds: &Sounds) -> bool {
+        if self.server {
+            self.serve();
+        } else {
+            self.listen(mobile);
+        }
+        if self.screen == Screen::Play {
+            let Some(role) = self.game.as_ref().map(|g| g.role) else { return true };
+            let inp = if mobile { read_touch(role, ts) } else { read_pc(last) };
+            if self.server {
+                self.host_step(dt, &inp);
+            } else {
+                self.client_step(dt, &inp);
+            }
+            let Some(g) = self.game.as_mut() else { return true };
+            for (s, v) in g.sfx.drain(..) {
+                sounds.play(s, v);
+            }
+            g.render(mobile, ts);
+            let done = g.state != State::Playing && g.end_t > 1.2;
+            let lost = !self.server && self.seen.elapsed().as_secs() >= 5;
+            if inp.back || lost || (done && (tap_pos().is_some() || is_key_pressed(KeyCode::Enter))) {
+                self.leave(mobile);
+                return true;
+            }
+            return false;
+        }
+        if self.screen == Screen::Search {
+            if self.addr.is_some() && self.seen.elapsed().as_secs() >= 5 {
+                self.addr = None;
+            }
+            self.search();
+        }
+        let (w, h) = (screen_width(), screen_height());
+        clear_background(Color::new(0.03, 0.03, 0.06, 1.0));
+        text_c("MAIN LAN", w / 2.0, h * 0.18, h * 0.1, RED);
+        let bw = (w * 0.7).min(640.0);
+        let rect = |y: f32| Rect::new(w / 2.0 - bw / 2.0, h * y, bw, h * 0.11);
+        let button = |r: Rect, t: &str| {
+            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.5, 0.1, 0.1, 1.0));
+            text_c(t, r.x + r.w / 2.0, r.y + r.h * 0.68, r.h * 0.55, WHITE);
+        };
+        let (a, b, back) = (rect(0.42), rect(0.57), rect(0.76));
+        let line = match self.screen {
+            Screen::Choose => {
+                button(a, "BUAT GAME");
+                button(b, "GABUNG");
+                "Semua perangkat harus di WiFi / hotspot yang sama".to_string()
+            }
+            Screen::Lobby => {
+                button(b, "MULAI");
+                let ip = local_ip().map_or("-".to_string(), |i| i.to_string());
+                format!("Pemain: {}/{}  (IP {})", self.peers.len() + 1, self.n + 1, ip)
+            }
+            _ if self.addr.is_some() => "Terhubung! Menunggu pembuat game menekan MULAI...".to_string(),
+            _ => "Mencari game di jaringan...".to_string(),
+        };
+        text_c(&line, w / 2.0, h * 0.32, h * 0.04, LIGHTGRAY);
+        text_c(&self.status, w / 2.0, h * 0.94, h * 0.035, ORANGE);
+        button(back, "KEMBALI");
+        let tap = tap_pos();
+        let hit = |r: Rect| tap.is_some_and(|p| r.contains(p));
+        if hit(back) || is_key_pressed(KeyCode::Escape) {
+            self.leave(mobile);
+            return true;
+        }
+        if self.screen == Screen::Choose && hit(a) {
+            self.start(true);
+        } else if self.screen == Screen::Choose && hit(b) {
+            self.start(false);
+        } else if self.screen == Screen::Lobby && (hit(b) || is_key_pressed(KeyCode::Enter)) {
+            self.begin(mobile);
+        }
+        false
+    }
+}
+
+// ---------------- snapshot
+
+impl Game {
+    fn set_human(&mut self, pid: usize, on: bool) {
+        if pid == 0 {
+            self.host.human = on;
+            if !on {
+                self.host.feel = false;
+            }
+        } else if let Some(t) = self.thieves.get_mut(pid - 1) {
+            t.human = on;
+        }
+        if !on {
+            self.inputs[pid] = Input::default();
+        }
+    }
+
+    fn write(&self, b: &mut Vec<u8>) {
+        let h = &self.host;
+        pf(b, &[h.pos.x, h.pos.y, h.yaw, h.reload_t, h.flash, h.anim, h.gait]);
+        b.extend_from_slice(&[h.floor as u8, h.shells as u8, h.feel as u8]);
+        for t in &self.thieves {
+            pf(b, &[t.pos.x, t.pos.y, t.yaw, t.anim, t.gait]);
+            b.extend_from_slice(&[t.floor as u8, t.alive as u8 | (t.moving as u8) << 1 | (t.running as u8) << 2]);
+        }
+        for it in &self.items {
+            b.push(it.taken as u8 | (it.fallen as u8) << 1);
+        }
+        let skip = self.noises.len().saturating_sub(30);
+        b.push((self.noises.len() - skip) as u8);
+        for n in &self.noises[skip..] {
+            pf(b, &[n.pos.x, n.pos.y, n.age, n.life, n.yaw]);
+            b.push(n.floor as u8);
+        }
+        let ev = &self.events[..self.events.len().min(12)];
+        b.push(ev.len() as u8);
+        for (s, p, f) in ev {
+            pf(b, &[p.x, p.y]);
+            b.extend_from_slice(&[*s as u8, *f as u8]);
+        }
+        b.extend_from_slice(&self.loot.to_le_bytes());
+        b.extend_from_slice(&[self.keys as u8, self.kills as u8, self.state as u8]);
+    }
+
+    fn read(&mut self, r: &mut Rd) {
+        let me = self.local;
+        let old_floor = if me == 0 { self.host.floor } else { self.thieves[me - 1].floor };
+        let old_shells = self.host.shells;
+        let (yaw, feel) = (self.host.yaw, self.host.feel);
+        let h = &mut self.host;
+        h.pos = r.v();
+        h.yaw = r.f();
+        h.reload_t = r.f();
+        h.flash = r.f();
+        h.anim = r.f();
+        h.gait = r.f();
+        h.floor = r.floor();
+        h.shells = r.u8() as u32;
+        h.feel = r.u8() != 0;
+        if me == 0 {
+            h.yaw = yaw;
+            h.feel = feel;
+            if h.shells < old_shells {
+                self.pitch = (self.pitch + 0.07).min(1.3);
+            }
+        }
+        for (i, t) in self.thieves.iter_mut().enumerate() {
+            let own_yaw = t.yaw;
+            t.pos = r.v();
+            t.yaw = r.f();
+            if me == i + 1 {
+                t.yaw = own_yaw;
+            }
+            t.anim = r.f();
+            t.gait = r.f();
+            t.floor = r.floor();
+            let f = r.u8();
+            t.alive = f & 1 != 0;
+            t.moving = f & 2 != 0;
+            t.running = f & 4 != 0;
+        }
+        for it in self.items.iter_mut() {
+            let f = r.u8();
+            it.taken = f & 1 != 0;
+            it.fallen = f & 2 != 0;
+        }
+        let count = r.u8();
+        self.noises.clear();
+        for _ in 0..count {
+            let (pos, age, life, yaw) = (r.v(), r.f(), r.f(), r.f());
+            let floor = r.floor();
+            self.noises.push(Noise { pos, floor, age, life, yaw });
+        }
+        for _ in 0..r.u8() {
+            let pos = r.v();
+            let s = match r.u8() {
+                0 => Sfx::Shot,
+                1 => Sfx::Reload,
+                2 => Sfx::Pickup,
+                3 => Sfx::Step,
+                _ => Sfx::Crash,
+            };
+            let floor = r.floor();
+            self.sfx_at(s, pos, floor);
+        }
+        self.events.clear();
+        self.loot = r.u32();
+        let (keys, kills) = (r.u8() as usize, r.u8() as usize);
+        self.state = match r.u8() {
+            0 => State::Playing,
+            1 => State::ThievesWin,
+            _ => State::HostWin,
+        };
+        if keys > self.keys && me > 0 {
+            self.say(&format!("Kunci ditemukan! {}/{}", keys, KEYS_NEEDED), 2.0);
+        }
+        if kills > self.kills {
+            self.say("Pencuri tertembak!", 2.0);
+        }
+        self.keys = keys;
+        self.kills = kills;
+        let floor = if me == 0 { self.host.floor } else { self.thieves[me - 1].floor };
+        if floor != old_floor {
+            self.fade = 0.5;
+        }
+    }
+}

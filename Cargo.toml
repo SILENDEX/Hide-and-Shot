@@ -1,0 +1,30 @@
+[package]
+name = "hide_and_shot"
+version = "0.1.0"
+edition = "2021"
+description = "Hide And Shot - game 3D tuan rumah buta vs pencuri"
+
+[dependencies]
+macroquad = { version = "0.4", features = ["audio"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2
+
+[package.metadata.android]
+package_name = "com.hideandshot.game"
+label = "Hide And Shot"
+android_version = 29
+target_sdk_version = 29
+min_sdk_version = 26
+fullscreen = true
+build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
+version_code = 1
+version_name = "0.1.0"
+
+# wajib untuk mode LAN
+[[package.metadata.android.permission]]
+name = "android.permission.INTERNET"
