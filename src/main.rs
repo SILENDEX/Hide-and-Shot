@@ -1955,7 +1955,7 @@ fn window_conf() -> Conf {
         window_title: "Hide And Shot".to_owned(),
         window_width: 1280,
         window_height: 720,
-        sample_count: 4,
+        sample_count: if cfg!(target_os = "android") { 1 } else { 4 },
         ..Default::default()
     }
 }
