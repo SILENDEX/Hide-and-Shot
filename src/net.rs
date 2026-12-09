@@ -15,6 +15,9 @@ impl Rd<'_> {
         self.0 = rest;
         a
     }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes([self.u8(), self.u8()])
+    }
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes([self.u8(), self.u8(), self.u8(), self.u8()])
     }
@@ -27,6 +30,14 @@ impl Rd<'_> {
     fn floor(&mut self) -> usize {
         (self.u8() as usize).min(FLOORS - 1)
     }
+}
+const MAP_W: f32 = MW as f32 * TILE;
+const MAP_D: f32 = MH as f32 * TILE;
+fn q16(v: f32, scale: f32) -> u16 {
+    (v / scale * 65535.0).clamp(0.0, 65535.0).round() as u16
+}
+fn dq16(v: u16, scale: f32) -> f32 {
+    v as f32 / 65535.0 * scale
 }
 fn pf(b: &mut Vec<u8>, x: &[f32]) {
     for v in x {
@@ -83,8 +94,10 @@ struct Peer {
     seen: Instant,
     inp: Input,
     yaw: Option<f32>,
+    pitch: f32,
     fire: u8,
     reload: u8,
+    usec: u8,
 }
 
 #[derive(PartialEq)]
@@ -113,6 +126,7 @@ pub struct Lan {
     yaw: f32,
     fire: u8,
     reload: u8,
+    usec: u8,
     status: String,
 }
 
@@ -137,6 +151,7 @@ impl Lan {
             yaw: 0.0,
             fire: 0,
             reload: 0,
+            usec: 0,
             status: String::new(),
         }
     }
@@ -170,8 +185,10 @@ impl Lan {
                         seen: Instant::now(),
                         inp: Input::default(),
                         yaw: None,
+                        pitch: 0.0,
                         fire: 0,
                         reload: 0,
+                        usec: 0,
                     });
                 }
             }
@@ -185,14 +202,17 @@ impl Lan {
                 let mut r = Rd(&data);
                 p.yaw = Some(r.f());
                 p.inp.mv = r.v().clamp_length_max(1.0);
+                p.pitch = r.f();
                 let flags = r.u8();
                 p.inp.run = flags & 1 != 0;
                 p.inp.feel = flags & 2 != 0;
-                let (fire, reload) = (r.u8(), r.u8());
+                let (fire, reload, usec) = (r.u8(), r.u8(), r.u8());
                 p.inp.fire |= fire != p.fire;
                 p.inp.reload |= reload != p.reload;
                 p.fire = fire;
                 p.reload = reload;
+                p.inp.interact |= usec != p.usec;
+                p.usec = usec;
             } else if kind == b'J' && self.screen == Screen::Lobby {
                 let mut b = packet(b'W');
                 b.push(p.pid as u8);
@@ -230,6 +250,7 @@ impl Lan {
             if let Some(y) = p.yaw {
                 if p.pid == 0 {
                     g.host.yaw = y;
+                    g.host.pitch = p.pitch;
                 } else {
                     g.thieves[p.pid - 1].yaw = y;
                 }
@@ -237,6 +258,7 @@ impl Lan {
             g.inputs[p.pid] = p.inp;
             p.inp.fire = false;
             p.inp.reload = false;
+            p.inp.interact = false;
         }
         g.update(dt, inp);
         self.tick += 1;
@@ -335,8 +357,13 @@ impl Lan {
         }
         self.fire = self.fire.wrapping_add(inp.fire as u8);
         self.reload = self.reload.wrapping_add(inp.reload as u8);
+        self.usec = self.usec.wrapping_add(inp.interact as u8);
         g.msg_t -= dt;
-        g.fade = (g.fade - dt * 2.5).max(0.0);
+        g.time += dt;
+        g.tick_fx(dt);
+        if g.role == Role::Host {
+            g.update_touch(dt);
+        }
         for it in g.items.iter_mut() {
             it.phase += dt;
         }
@@ -349,8 +376,8 @@ impl Lan {
             g.end_t += dt;
         }
         let mut b = packet(b'I');
-        pf(&mut b, &[self.yaw, inp.mv.x, inp.mv.y]);
-        b.extend_from_slice(&[inp.run as u8 | (inp.feel as u8) << 1, self.fire, self.reload]);
+        pf(&mut b, &[self.yaw, inp.mv.x, inp.mv.y, g.pitch]);
+        b.extend_from_slice(&[inp.run as u8 | (inp.feel as u8) << 1, self.fire, self.reload, self.usec]);
         if let (Some(s), Some(a)) = (self.sock.as_ref(), self.addr) {
             let _ = s.send_to(&b, a);
         }
@@ -468,27 +495,46 @@ impl Game {
             b.extend_from_slice(&[t.floor as u8, t.alive as u8 | (t.moving as u8) << 1 | (t.running as u8) << 2]);
         }
         for it in &self.items {
-            b.push(it.taken as u8 | (it.fallen as u8) << 1);
+            b.extend_from_slice(&q16(it.pos.x, MAP_W).to_le_bytes());
+            b.extend_from_slice(&q16(it.pos.y, MAP_D).to_le_bytes());
+            b.extend_from_slice(&q16(it.z, 6.5).to_le_bytes());
+            b.push((it.yaw.rem_euclid(2.0 * PI) / (2.0 * PI) * 255.0) as u8);
+            b.push((it.tilt / 1.6 * 255.0).clamp(0.0, 255.0) as u8);
+            b.push(it.taken as u8 | (it.broken as u8) << 1 | (it.moving as u8) << 2);
         }
-        let skip = self.noises.len().saturating_sub(30);
+        for fr in &self.frames {
+            b.push(!fr.hanging() as u8);
+        }
+        let skip = self.noises.len().saturating_sub(24);
         b.push((self.noises.len() - skip) as u8);
         for n in &self.noises[skip..] {
             pf(b, &[n.pos.x, n.pos.y, n.age, n.life, n.yaw]);
-            b.push(n.floor as u8);
+            b.extend_from_slice(&[n.floor as u8, n.kind]);
         }
         let ev = &self.events[..self.events.len().min(12)];
         b.push(ev.len() as u8);
-        for (s, p, f) in ev {
+        for (s, p, f, z) in ev {
             pf(b, &[p.x, p.y]);
-            b.extend_from_slice(&[*s as u8, *f as u8]);
+            b.extend_from_slice(&[*s as u8, *f as u8, (z * 50.0).clamp(0.0, 255.0) as u8]);
         }
         b.extend_from_slice(&self.loot.to_le_bytes());
         b.extend_from_slice(&[self.keys as u8, self.kills as u8, self.state as u8]);
+        b.push(self.locks_open as u8);
+        b.push((self.lock_prog / LOCK_T * 255.0).clamp(0.0, 255.0) as u8);
+        let mut bits = vec![0u8; (self.lamps.len() + 7) / 8];
+        for (i, l) in self.lamps.iter().enumerate() {
+            if l.on {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+        }
+        b.extend_from_slice(&bits);
+        for d in &self.world.doors {
+            b.push((d.target > 0.5) as u8);
+        }
     }
 
     fn read(&mut self, r: &mut Rd) {
         let me = self.local;
-        let old_floor = if me == 0 { self.host.floor } else { self.thieves[me - 1].floor };
         let old_shells = self.host.shells;
         let (yaw, feel) = (self.host.yaw, self.host.feel);
         let h = &mut self.host;
@@ -523,17 +569,37 @@ impl Game {
             t.moving = f & 2 != 0;
             t.running = f & 4 != 0;
         }
+        let mut broke: Vec<Kind> = Vec::new();
         for it in self.items.iter_mut() {
+            let x = dq16(r.u16(), MAP_W);
+            let y = dq16(r.u16(), MAP_D);
+            it.pos = vec2(x, y);
+            it.z = dq16(r.u16(), 6.5);
+            it.yaw = r.u8() as f32 / 255.0 * 2.0 * PI;
+            it.tilt = r.u8() as f32 / 255.0 * 1.6;
             let f = r.u8();
             it.taken = f & 1 != 0;
-            it.fallen = f & 2 != 0;
+            if f & 2 != 0 && !it.broken {
+                broke.push(it.kind);
+            }
+            it.broken = f & 2 != 0;
+            it.moving = f & 4 != 0;
+        }
+        for k in broke {
+            self.on_break(k);
+        }
+        for fr in self.frames.iter_mut() {
+            if r.u8() != 0 {
+                fr.trigger();
+            }
         }
         let count = r.u8();
         self.noises.clear();
         for _ in 0..count {
             let (pos, age, life, yaw) = (r.v(), r.f(), r.f(), r.f());
             let floor = r.floor();
-            self.noises.push(Noise { pos, floor, age, life, yaw });
+            let kind = r.u8();
+            self.noises.push(Noise { pos, floor, age, life, yaw, kind });
         }
         for _ in 0..r.u8() {
             let pos = r.v();
@@ -542,10 +608,16 @@ impl Game {
                 1 => Sfx::Reload,
                 2 => Sfx::Pickup,
                 3 => Sfx::Step,
-                _ => Sfx::Crash,
+                4 => Sfx::Crash,
+                5 => Sfx::Shatter,
+                7 => Sfx::Lock,
+                9 => Sfx::DoorOpen,
+                10 => Sfx::DoorShut,
+                _ => Sfx::Frame,
             };
             let floor = r.floor();
-            self.sfx_at(s, pos, floor);
+            let z = r.u8() as f32 / 50.0;
+            self.sfx_at_z(s, pos, floor, z);
         }
         self.events.clear();
         self.loot = r.u32();
@@ -555,6 +627,28 @@ impl Game {
             1 => State::ThievesWin,
             _ => State::HostWin,
         };
+        let locks = r.u8() as usize;
+        self.lock_prog = r.u8() as f32 / 255.0 * LOCK_T;
+        if locks > self.locks_open {
+            if locks >= KEYS_NEEDED {
+                self.say("Semua gembok terbuka! Kabur lewat pintu!", 3.0);
+            } else {
+                self.say(&format!("Gembok {}/{} terbuka", locks, KEYS_NEEDED), 2.0);
+            }
+        }
+        self.locks_open = locks;
+        let nb = (self.lamps.len() + 7) / 8;
+        let bits: Vec<u8> = (0..nb).map(|_| r.u8()).collect();
+        for (i, l) in self.lamps.iter_mut().enumerate() {
+            let on = bits[i / 8] & (1 << (i % 8)) != 0;
+            if l.on && !on {
+                l.spark = 0.9;
+            }
+            l.on = on;
+        }
+        for d in self.world.doors.iter_mut() {
+            d.target = r.u8() as f32;
+        }
         if keys > self.keys && me > 0 {
             self.say(&format!("Kunci ditemukan! {}/{}", keys, KEYS_NEEDED), 2.0);
         }
@@ -563,9 +657,50 @@ impl Game {
         }
         self.keys = keys;
         self.kills = kills;
-        let floor = if me == 0 { self.host.floor } else { self.thieves[me - 1].floor };
-        if floor != old_floor {
-            self.fade = 0.5;
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_bolak_balik() {
+        rand::srand(11);
+        let mut a = Game::new(Role::Thief, 2);
+        a.host.human = true;
+        // barang pecah, bingkai jatuh, barang melayang, dan jejak suara harus ikut terkirim
+        let vi = a.items.iter().position(|i| i.kind == Kind::Vase).unwrap();
+        a.items[vi].broken = true;
+        let gi = a.items.iter().position(|i| i.kind == Kind::Gold).unwrap();
+        a.items[gi].pos = vec2(10.25, 6.5);
+        a.items[gi].z = 0.4;
+        a.items[gi].moving = true;
+        a.frames[2].trigger();
+        a.lamps[3].on = false;
+        a.keys = 4;
+        a.locks_open = 2;
+        a.lock_prog = 1.5;
+        a.emit_noise(vec2(5.0, 5.0), 0, 3, 0.0);
+        a.emit_noise_z(vec2(6.0, 5.0), 0, 2, 0.0, 0.85);
+        let mut b = Vec::new();
+        a.write(&mut b);
+        assert!(b.len() < 1400, "paket terlalu besar: {}", b.len());
+
+        rand::srand(11);
+        let mut c = Game::new(Role::Thief, 2);
+        c.local = 1;
+        c.read(&mut Rd(&b));
+        assert!(c.items[vi].broken);
+        assert!((c.items[gi].pos - vec2(10.25, 6.5)).length() < 0.01);
+        assert!((c.items[gi].z - 0.4).abs() < 0.001);
+        assert!(!c.frames[2].hanging() && c.frames[0].hanging());
+        assert_eq!(c.noises.len(), 2);
+        assert_eq!(c.noises[0].kind, 3);
+        assert_eq!(c.noises[1].kind, 2);
+        assert!(!c.shards.is_empty(), "pecahan harus muncul juga di klien");
+        assert!(!c.lamps[3].on && c.lamps[2].on, "lampu pecah harus ikut terkirim");
+        assert_eq!(c.locks_open, 2);
+        assert!((c.lock_prog - 1.5).abs() < 0.02);
     }
 }

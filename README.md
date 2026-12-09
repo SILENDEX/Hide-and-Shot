@@ -3,17 +3,19 @@
 Game 3D (Rust + macroquad) untuk PC (Windows/Linux) dan Android.
 
 ## Cerita
-Pencuri (1-10) masuk ke rumah 2 lantai, lalu pintu utama langsung terkunci.
+Pencuri (1-10) masuk ke rumah 2 lantai, lalu pintu utama langsung digembok (5 gembok).
 Tuan rumah (1) buta, tapi bisa meraba dinding, punya pendengaran tajam, dan
 shotgun 2 peluru (reload 3 detik).
 
-- **Pencuri**: lihat normal. Cari **5 kunci** + harta, lalu kabur lewat pintu utama
+- **Pencuri**: cari **5 kunci** + harta. Di pintu utama, tahan E / tombol kunci untuk membuka gembok
+  **satu per satu** (tiap gembok 1 kunci + 3 detik, dan berbunyi logam yang terdengar tuan rumah). Setelah 5 gembok terbuka, kabur lewat pintu utama
   (pintu oranye di sisi timur lantai 1). Berlari = berisik. Barang yang tersenggol
-  saat berlari akan jatuh dan berbunyi.
+  saat berlari akan terlempar, jatuh dan berbunyi.
 - **Tuan rumah**: layar gelap. Dinding hanya terasa dalam jarak dekat (tahan RABA
   untuk jangkauan lebih jauh, jalan jadi lambat). Suara pencuri muncul sebagai
   siluet merah samar yang berkedip lambat + titik merah penunjuk arah.
-- Tangga: injak kotak oranye (naik) / biru (turun).
+- Tangga: tangga fisik di ruang kiri bawah (3 petak, menanjak ke timur). Jalan biasa,
+  tidak ada teleport; tangga hanya bisa dimasuki dari ujung bawah atau ujung atas.
 
 ## Kontrol
 PC: WASD gerak, mouse atau panah = lihat, Shift = lari, klik kiri/Spasi = tembak,
@@ -34,3 +36,32 @@ GitHub: lihat `.github/workflows/build.yml` (Linux, Windows .exe, Android .apk).
 Sudut pandang orang pertama: tangan/shotgun terlihat (recoil, reload, pump, meraba),
 kamera bergoyang saat berjalan/berlari. Tuan rumah dan pencuri berkerangka
 (kaki/lengan berayun, badan condong saat lari, napas saat diam, jatuh saat tertembak).
+
+## Barang, fisika & bingkai foto
+- Setiap barang punya bentuk 3D, massa dan gesekan sendiri (emas berat hampir tak bergerak,
+  vas/piala terguling dan menggelinding). 8 harta ada di atas meja, sisanya di lantai.
+- **Mudah pecah** (mahal): vas porselen (2500) dan bola kristal (1800). Pecah bila tertembak,
+  jatuh dari meja, atau terlempar keras ke dinding; nilainya hilang dan terdengar kaca pecah.
+- Orang yang bergerak cepat (pencuri berlari, tuan rumah berjalan) menyenggol barang dan bingkai.
+  Tembakan mendorong barang biasa, memecahkan barang mudah pecah.
+- **Bingkai foto** menempel di dinding; jatuh bila tersenggol atau tertembak dan meninggalkan
+  jejak suara (cincin merah di layar tuan rumah, bertahan 6 detik).
+
+## Tes
+`cargo test` menjalankan tes logika (tangga, pecah, bingkai, bot, sinkronisasi LAN) tanpa jendela.
+
+## Isi rumah, lampu, raba
+- **Perabot**: lemari, rak buku, kasur (kamar tidur lantai 2), sofa; semua bersandar di dinding, punya tabrakan
+  kotak yang pas. Lemari dan rak buku menghalangi pandangan dan peluru.
+- **Lampu gantung** menerangi ruangan secara nyata (terang menurun dengan jarak, terhalang dinding, tidak
+  tembus ke ruang lain). Tembak lampu sambil mendongak: lampu pecah, kaca berjatuhan, percikan listrik, dan
+  ruangan jadi gelap permanen. Kilatan shotgun sesaat menerangi sekitar.
+- **Tuan rumah**: badan besar, botak, alis lebat menutupi mata, hidung besar, kumis tebal menjuntai.
+- **Raba (E / klik kanan)**: tangan menyapu kiri-kanan sejauh ~1,2 m. Hanya benda yang benar-benar tersentuh
+  muncul sebagai bidang tangan yang memudar 7 detik (dinding biru, perabot oranye, meja hijau, barang kuning).
+  Menyentuh barang di meja bisa menggesernya atau menjatuhkannya.
+
+## Pintu, suara, tekstur
+- **Pintu**: bisa dibuka/ditutup dengan tombol `F` (PC) atau tombol PINTU (layar sentuh). Pintu tertutup menghalangi badan, pandangan, dan peluru; bot membuka pintu sendiri. Pintu tidak menutup jika ada orang di ambangnya. Bunyi buka/tutup ikut terdengar tuan rumah.
+- **Suara**: semua efek dibuat secara prosedural (audio.rs) dengan gema ruangan: tembakan, isi ulang, langkah, pecah, gembok, pintu, dan suara latar rumah.
+- **Tekstur**: dibuat prosedural saat start (tex.rs): plester dinding (warna beda tiap area), papan lantai, serat kayu untuk perabot/pintu/tangga, dan anyaman kain untuk sofa dan kasur.
