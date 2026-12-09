@@ -55,6 +55,15 @@ impl FKind {
             FKind::Sofa => b'S',
         }
     }
+    /// Tinggi permukaan tempat barang bisa diletakkan (kasur, dudukan sofa, papan rak); lemari tidak ada.
+    pub fn surface(self) -> Option<f32> {
+        match self {
+            FKind::Wardrobe => None,
+            FKind::Shelf => Some(1.27),
+            FKind::Bed => Some(0.54),
+            FKind::Sofa => Some(0.54),
+        }
+    }
     /// Perabot tinggi menghalangi pandangan dan peluru.
     pub fn tall(self) -> bool {
         matches!(self, FKind::Wardrobe | FKind::Shelf)
@@ -198,6 +207,13 @@ impl World {
     pub fn furn_point(&self, f: usize, p: Vec2) -> bool {
         self.furn.iter().any(|fu| fu.floor == f && fu.contains(p, 0.0))
     }
+    /// Tinggi permukaan perabot di bawah titik p (barang bisa bertumpu), jika ada.
+    pub fn furn_surface(&self, f: usize, p: Vec2) -> Option<f32> {
+        self.furn
+            .iter()
+            .find(|fu| fu.floor == f && fu.contains(p, 0.0))
+            .and_then(|fu| fu.kind.surface())
+    }
     /// Titik p terhalang perabot tinggi (lemari, rak buku)?
     pub fn furn_sight(&self, f: usize, p: Vec2) -> bool {
         self.furn.iter().any(|fu| fu.floor == f && fu.kind.tall() && fu.contains(p, 0.0))
@@ -209,6 +225,14 @@ impl World {
 /// Petak celah dinding yang diberi daun pintu (di kedua lantai).
 pub const DOOR_TILES: [(i32, i32); 6] = [(4, 5), (10, 5), (15, 5), (4, 9), (12, 9), (17, 9)];
 
+/// Cara tuan rumah (buta) merasakan pencuri.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sense {
+    Near,
+    Front,
+    Step,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Door {
     pub floor: usize,
@@ -217,6 +241,8 @@ pub struct Door {
     /// 0 = tertutup, 1 = terbuka penuh (bergerak halus menuju `target`)
     pub open: f32,
     pub target: f32,
+    /// arah ayun daun pintu: +1 ke selatan, -1 ke utara (menjauhi orang yang membukanya)
+    pub swing: f32,
 }
 
 impl World {
@@ -229,28 +255,133 @@ impl World {
     }
 }
 
+/// Lebar bukaan pintu dan panjang daun pintu (celah 1,1 m di petak 2 m, daun 1,0 m berengsel di sisi barat).
+pub const DOOR_HALF: f32 = 0.6;
+pub const DOOR_LEAF: f32 = 1.15;
+pub const DOOR_MAX: f32 = 1.45;
+
+impl Door {
+    pub fn angle(&self) -> f32 {
+        self.open * DOOR_MAX
+    }
+    pub fn hinge(&self) -> Vec2 {
+        let c = tile_center(self.x, self.y);
+        vec2(c.x - DOOR_HALF, c.y)
+    }
+    /// Ujung bebas daun pintu pada sudut saat ini.
+    pub fn tip(&self) -> Vec2 {
+        let a = self.angle();
+        self.hinge() + vec2(a.cos(), self.swing * a.sin()) * DOOR_LEAF
+    }
+}
+
+fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+impl World {
+    /// Tiang pintu (dinding di kiri-kanan celah) dan daun pintu yang bergerak menjadi penghalang badan.
+    pub fn door_hit(&self, f: usize, p: Vec2, r: f32) -> bool {
+        let (tx, ty) = tile_of(p);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if self.at(f, tx + dx, ty + dy) != b'P' {
+                    continue;
+                }
+                let Some(i) = self.door_idx(f, tx + dx, ty + dy) else { continue };
+                let d = &self.doors[i];
+                let c = tile_center(d.x, d.y);
+                if (p.y - c.y).abs() < TILE / 2.0 + r {
+                    let ax = (p.x - c.x).abs();
+                    if ax + r > DOOR_HALF && ax - r < TILE / 2.0 {
+                        return true;
+                    }
+                }
+                if seg_dist(p, d.hinge(), d.tip()) < r + 0.05 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Daun pintu yang berayun mendorong orang yang berdiri di jalurnya keluar (tidak terjepit).
+    pub fn door_depen(&self, f: usize, p: Vec2, r: f32) -> Vec2 {
+        let (tx, ty) = tile_of(p);
+        let mut q = p;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if self.at(f, tx + dx, ty + dy) != b'P' {
+                    continue;
+                }
+                let Some(i) = self.door_idx(f, tx + dx, ty + dy) else { continue };
+                let d = &self.doors[i];
+                if d.open < 0.02 || d.open > 0.98 && d.target > 0.5 && d.open == d.target {
+                    // pintu diam: tidak mendorong
+                    if d.open < 0.02 {
+                        continue;
+                    }
+                }
+                let (a, b) = (d.hinge(), d.tip());
+                let ab = b - a;
+                let t = ((q - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                let c = a + ab * t;
+                let off = q - c;
+                let dist = off.length();
+                let need = r + 0.06;
+                if dist < need {
+                    let n = if dist > 1e-4 { off / dist } else { vec2(-ab.y, ab.x).normalize_or_zero() };
+                    q = c + n * need;
+                }
+            }
+        }
+        q
+    }
+    /// Tiang pintu menghalangi pandangan dan cahaya.
+    pub fn door_sight(&self, f: usize, p: Vec2) -> bool {
+        let (tx, ty) = tile_of(p);
+        self.at(f, tx, ty) == b'P' && (p.x - tile_center(tx, ty).x).abs() > DOOR_HALF
+    }
+}
+
 pub fn draw_door(d: &Door, fog: f32, tx: Option<&tex::Tex>) {
     let gr = tx.map(|t| &t.grain);
+    let pl = tx.map(|t| &t.plaster);
     let base = d.floor as f32 * FLOOR_H;
     let c = tile_center(d.x, d.y);
     let sh = |col: Color| shade(col, fog);
     let wood = col(0.5, 0.32, 0.17);
-    // kusen atas
-    obox_t(vec3(c.x, base + 2.8, c.y), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.2, 0.0), vec3(0.0, 0.0, 0.1), sh(col(0.3, 0.19, 0.1)), true, gr);
-    // daun pintu berengsel di sisi barat petak, berayun ke arah selatan
-    let hinge = vec3(c.x - 1.0 + 0.05, base, c.y);
-    let a = d.open * 1.55;
-    let dir = vec3(a.cos(), 0.0, a.sin());
-    let side = vec3(-a.sin(), 0.0, a.cos());
-    let ctr = hinge + dir * 0.95 + vec3(0.0, 1.3, 0.0);
-    obox_t(ctr, dir * 0.93, vec3(0.0, 1.3, 0.0), side * 0.04, sh(wood), true, gr);
+    let wall = col(0.84, 0.78, 0.68);
+    // tiang dinding di kiri dan kanan celah, dan dinding di atas pintu
+    let jw = (TILE / 2.0 - DOOR_HALF) / 2.0;
+    for sg in [-1.0f32, 1.0] {
+        let jx = c.x + sg * (DOOR_HALF + jw);
+        obox_t(vec3(jx, base + WALL_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, WALL_H / 2.0, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(wall), true, pl);
+        // kusen kayu menempel di sisi celah
+        obox_t(vec3(c.x + sg * (DOOR_HALF - 0.02), base + 1.05, c.y), vec3(0.03, 0.0, 0.0), vec3(0.0, 1.05, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(col(0.3, 0.19, 0.1)), true, gr);
+    }
+    obox_t(vec3(c.x, base + 2.1 + (WALL_H - 2.1) / 2.0, c.y), vec3(TILE / 2.0, 0.0, 0.0), vec3(0.0, (WALL_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(wall), true, pl);
+    obox_t(vec3(c.x, base + 2.08, c.y), vec3(DOOR_HALF, 0.0, 0.0), vec3(0.0, 0.03, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(col(0.3, 0.19, 0.1)), true, gr);
+    // daun pintu: tipis, berengsel di tiang barat, berayun ke selatan
+    let hinge = d.hinge();
+    let a = d.angle();
+    let dir = vec3(a.cos(), 0.0, d.swing * a.sin());
+    let side = vec3(-d.swing * a.sin(), 0.0, a.cos());
+    let hp = vec3(hinge.x, base, hinge.y);
+    let ctr = hp + dir * (DOOR_LEAF / 2.0) + vec3(0.0, 1.03, 0.0);
+    obox_t(ctr, dir * (DOOR_LEAF / 2.0), vec3(0.0, 1.03, 0.0), side * 0.04, sh(wood), true, gr);
     let panel = col(0.58, 0.4, 0.22);
     for sg in [-1.0f32, 1.0] {
         let pc = ctr + side * (0.042 * sg);
-        obox_t(pc + vec3(0.0, 0.5, 0.0), dir * 0.65, vec3(0.0, 0.38, 0.0), side * 0.006, sh(panel), true, gr);
-        obox_t(pc - vec3(0.0, 0.5, 0.0), dir * 0.65, vec3(0.0, 0.5, 0.0), side * 0.006, sh(panel), true, gr);
-        let kn = hinge + dir * 1.7 + vec3(0.0, 1.0, 0.0) + side * (0.07 * sg);
+        obox_t(pc + vec3(0.0, 0.5, 0.0), dir * 0.32, vec3(0.0, 0.34, 0.0), side * 0.006, sh(panel), true, gr);
+        obox_t(pc - vec3(0.0, 0.5, 0.0), dir * 0.32, vec3(0.0, 0.46, 0.0), side * 0.006, sh(panel), true, gr);
+        let kn = hp + dir * (DOOR_LEAF - 0.1) + vec3(0.0, 1.0, 0.0) + side * (0.07 * sg);
         draw_sphere(kn, 0.03, None, sh(col(0.85, 0.7, 0.25)));
+    }
+    // engsel logam
+    for hy in [0.25f32, 1.0, 1.8] {
+        limb(hp + vec3(0.0, hy - 0.07, 0.0), hp + vec3(0.0, hy + 0.07, 0.0), 0.04, sh(col(0.35, 0.35, 0.38)), true);
     }
 }
 
@@ -460,6 +591,35 @@ impl Game {
         }
     }
 
+    // ---------- indra tuan rumah
+
+    /// Pencuri yang dirasakan tuan rumah: menempel di badan, tepat di depannya, atau langkah kaki di dekatnya.
+    pub fn host_senses(&self) -> Vec<(usize, Sense)> {
+        let hp = self.host.pos;
+        let hz = elev(hp, self.host.floor);
+        let fwd = vec2(self.host.yaw.cos(), self.host.yaw.sin());
+        let mut v = Vec::new();
+        for (i, t) in self.thieves.iter().enumerate() {
+            if !t.alive || (elev(t.pos, t.floor) - hz).abs() > 1.5 {
+                continue;
+            }
+            let to = t.pos - hp;
+            let d = to.length();
+            if d < 0.01 {
+                continue;
+            }
+            let clear = los(&self.world, self.host.floor, hp, t.pos);
+            if clear && d < 1.1 {
+                v.push((i, Sense::Near));
+            } else if clear && d < 3.3 && to.dot(fwd) / d > 0.82 {
+                v.push((i, Sense::Front));
+            } else if t.gait > 0.3 && t.gait < 1.6 && d < if clear { 4.5 } else { 2.5 } {
+                v.push((i, Sense::Step));
+            }
+        }
+        v
+    }
+
     // ---------- pintu interior
 
     /// Buka / tutup pintu terdekat yang ada di depan pemain.
@@ -484,14 +644,18 @@ impl Game {
         let c = tile_center(d.x, d.y);
         if d.target > 0.5 {
             // tidak menutup pintu bila ada orang di ambangnya
-            let blocked = self.thieves.iter().any(|t| t.alive && t.floor == floor && (t.pos - c).length() < 1.2)
-                || (self.host.floor == floor && (self.host.pos - c).length() < 1.2);
+            let near = |p: Vec2| (p.x - c.x).abs() < 0.9 && (p.y - c.y).abs() < 1.3;
+            let blocked = self.thieves.iter().any(|t| t.alive && t.floor == floor && near(t.pos))
+                || (self.host.floor == floor && near(self.host.pos));
             if blocked {
                 return;
             }
             self.world.doors[i].target = 0.0;
             self.emit_noise_z(c, floor, 6, 0.0, 1.0);
         } else {
+            if self.world.doors[i].open < 0.05 {
+                self.world.doors[i].swing = if pos.y > c.y { -1.0 } else { 1.0 };
+            }
             self.world.doors[i].target = 1.0;
             self.emit_noise_z(c, floor, 5, 0.0, 1.0);
         }
@@ -508,6 +672,9 @@ impl Game {
         }
         if let Some(i) = hit {
             let (c, f) = (tile_center(self.world.doors[i].x, self.world.doors[i].y), floor);
+            if self.world.doors[i].open < 0.05 {
+                self.world.doors[i].swing = if pos.y > c.y { -1.0 } else { 1.0 };
+            }
             self.world.doors[i].target = 1.0;
             self.emit_noise_z(c, f, 5, 0.0, 1.0);
         }
@@ -596,7 +763,11 @@ impl Game {
                 }
             }
             b'P' => {
-                if self.world.door_closed(fl, tx, ty) && y < 2.6 {
+                let cx = tile_center(tx, ty).x;
+                if (q.x - cx).abs() > DOOR_HALF && y < WALL_H {
+                    return Some(Touched::Wall);
+                }
+                if self.world.door_closed(fl, tx, ty) && y < 2.1 {
                     return Some(Touched::Wall);
                 }
             }

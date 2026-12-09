@@ -65,3 +65,14 @@ kamera bergoyang saat berjalan/berlari. Tuan rumah dan pencuri berkerangka
 - **Pintu**: bisa dibuka/ditutup dengan tombol `F` (PC) atau tombol PINTU (layar sentuh). Pintu tertutup menghalangi badan, pandangan, dan peluru; bot membuka pintu sendiri. Pintu tidak menutup jika ada orang di ambangnya. Bunyi buka/tutup ikut terdengar tuan rumah.
 - **Suara**: semua efek dibuat secara prosedural (audio.rs) dengan gema ruangan: tembakan, isi ulang, langkah, pecah, gembok, pintu, dan suara latar rumah.
 - **Tekstur**: dibuat prosedural saat start (tex.rs): plester dinding (warna beda tiap area), papan lantai, serat kayu untuk perabot/pintu/tangga, dan anyaman kain untuk sofa dan kasur.
+
+## Perbaikan sentuhan
+Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan joystick/kamera tidak lagi macet bila event lepas jari terlewat.
+
+## Pembaruan: tangga, pintu, barang, indra tuan rumah
+- **Tangga**: lantai bawah/atas tetap digambar (perabot, lampu, orang) selama berada dekat tangga, jadi tidak lagi "lenyap" saat naik atau turun.
+- **Pintu**: celah 1,2 m di petak 2 m dengan tiang dinding di kiri-kanan, daun pintu tipis (1,15 m) berengsel di tiang barat. Daun berayun menjauhi orang yang membukanya, mendorong orang yang berdiri di jalurnya, dan tidak menghalangi dari jauh. Tidak bisa ditutup bila ada orang di ambangnya.
+- **Barang**: kunci dan harta kini diletakkan di meja, kasur, dudukan sofa, dan papan rak (tidak di lantai). Barang berfisika di permukaan itu (bisa tersenggol, jatuh, pecah). Diambil manual: tombol AMBIL (layar sentuh) atau klik/Spasi (PC) sambil menghadap barang; bot mengambil setelah berdiri dekat sebentar.
+- **Tuan rumah**: tubuh lebih gemuk (perut bulat, anggota badan tebal, pipi), tampil lebih muda, kumis hitam.
+- **Indra tuan rumah**: merasakan pencuri yang menempel (<1,1 m) dan yang tepat di depan (<3,3 m, kerucut sekitar 35 derajat) sebagai bayangan oranye, serta langkah kaki orang berjalan di dekatnya (<4,5 m) sebagai bayangan merah berdenyut. Bot tuan rumah ikut mengejar langkah dan membidik orang di depannya.
+- **Tabrakan karakter**: tuan rumah dan pencuri tidak bisa saling menembus (didorong menjauh, tetap menghormati dinding).

@@ -529,7 +529,7 @@ impl Game {
         }
         b.extend_from_slice(&bits);
         for d in &self.world.doors {
-            b.push((d.target > 0.5) as u8);
+            b.push((d.target > 0.5) as u8 | ((d.swing < 0.0) as u8) << 1);
         }
     }
 
@@ -647,7 +647,9 @@ impl Game {
             l.on = on;
         }
         for d in self.world.doors.iter_mut() {
-            d.target = r.u8() as f32;
+            let v = r.u8();
+            d.target = (v & 1) as f32;
+            d.swing = if v & 2 != 0 { -1.0 } else { 1.0 };
         }
         if keys > self.keys && me > 0 {
             self.say(&format!("Kunci ditemukan! {}/{}", keys, KEYS_NEEDED), 2.0);

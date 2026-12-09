@@ -192,7 +192,7 @@ pub fn support(world: &World, f: usize, p: Vec2) -> f32 {
             return TABLE_H;
         }
     }
-    0.0
+    world.furn_surface(f, p).unwrap_or(0.0)
 }
 
 fn item_blocked(world: &World, f: usize, p: Vec2, r: f32, z: f32) -> bool {
@@ -208,13 +208,17 @@ fn item_blocked(world: &World, f: usize, p: Vec2, r: f32, z: f32) -> bool {
             }
             // perabot rendah menahan barang yang meluncur di lantai
             b'W' | b'K' | b'B' | b'S' => {
-                if z < 0.9 && world.furn_point(f, q) {
-                    return true;
+                // perabot menahan barang yang lebih rendah dari permukaannya
+                if let Some(fu) = world.furn.iter().find(|fu| fu.floor == f && fu.contains(q, 0.0)) {
+                    let top = fu.kind.surface().unwrap_or(fu.kind.dims().2);
+                    if z < top - 0.03 {
+                        return true;
+                    }
                 }
             }
             b'T' => {
                 // sisi meja menahan barang yang meluncur di lantai
-                if z < 0.3 {
+                if z < TABLE_H - 0.05 {
                     let c = tile_center(tx, ty);
                     if (q.x - c.x).abs() < 0.75 && (q.y - c.y).abs() < 0.75 {
                         return true;
@@ -653,7 +657,7 @@ impl Game {
         }
         self.shards.retain(|s| s.life > 0.0);
         for d in self.world.doors.iter_mut() {
-            d.open += (d.target - d.open).clamp(-dt * 2.5, dt * 2.5);
+            d.open += (d.target - d.open).clamp(-dt * 1.7, dt * 1.7);
         }
         for l in self.lamps.iter_mut() {
             l.spark = (l.spark - dt).max(0.0);
@@ -822,44 +826,94 @@ impl Game {
         }
     }
 
-    /// Pencuri mengambil kunci dan harta yang terjangkau.
-    pub fn update_pickups(&mut self) {
-        let mut picks: Vec<(usize, Kind, Vec2, usize, f32)> = Vec::new();
-        for (ti, t) in self.thieves.iter().enumerate() {
-            if !t.alive {
+    /// Barang yang bisa diambil pencuri `ti` sekarang: terjangkau tangan dan menghadap ke arahnya.
+    pub fn take_target(&self, ti: usize) -> Option<usize> {
+        let t = &self.thieves[ti];
+        if !t.alive {
+            return None;
+        }
+        let tz = elev(t.pos, t.floor);
+        let fwd = vec2(t.yaw.cos(), t.yaw.sin());
+        let hand = vec3(t.pos.x, tz + 1.15, t.pos.y);
+        let mut best: Option<(f32, usize)> = None;
+        for (k, it) in self.items.iter().enumerate() {
+            if it.taken || it.broken || it.floor != floor_of_z(it.world_z()) {
                 continue;
             }
-            let tz = elev(t.pos, t.floor);
-            for it in self.items.iter_mut() {
-                if it.taken || it.broken || (it.world_z() - tz).abs() > 1.7 {
-                    continue;
+            let ip = vec3(it.pos.x, it.world_z() + 0.1, it.pos.y);
+            let d = (ip - hand).length();
+            if d > 1.7 || (it.world_z() - tz) > 1.95 || (it.world_z() - tz) < -0.2 {
+                continue;
+            }
+            let flat = it.pos - t.pos;
+            let fl = flat.length();
+            if fl > 0.7 && flat.normalize_or_zero().dot(fwd) < 0.45 {
+                continue;
+            }
+            // dinding dan pintu tidak boleh menghalangi (perabot tempat barang berada tidak dihitung)
+            let n = (fl / 0.25).ceil() as i32;
+            let mut blocked = false;
+            for s in 1..n {
+                let q = t.pos + flat * (s as f32 / n as f32);
+                let (qx, qy) = tile_of(q);
+                if self.world.tall(t.floor, qx, qy) || self.world.door_sight(t.floor, q) {
+                    blocked = true;
+                    break;
                 }
-                let on_table = it.z > 0.3;
-                let reach = if on_table { 1.9 } else { 0.9 };
-                let d = (it.pos - t.pos).length();
-                if d < reach && (!on_table || los(&self.world, it.floor, t.pos, it.pos)) {
-                    it.taken = true;
-                    it.moving = false;
-                    picks.push((ti, it.kind, it.pos, it.floor, it.z));
-                }
+            }
+            if blocked {
+                continue;
+            }
+            let score = d + (1.0 - flat.normalize_or_zero().dot(fwd)) * 0.8;
+            if best.map_or(true, |b| score < b.0) {
+                best = Some((score, k));
             }
         }
+        best.map(|b| b.1)
+    }
+
+    /// Pencuri `ti` mengambil barang terdekat di depannya (tombol AMBIL / klik).
+    pub fn take_item(&mut self, ti: usize) -> bool {
+        let Some(k) = self.take_target(ti) else { return false };
+        let (kind, pos, floor, z) = {
+            let it = &mut self.items[k];
+            it.taken = true;
+            it.moving = false;
+            (it.kind, it.pos, it.floor, it.z)
+        };
         let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
-        for (ti, kind, pos, floor, z) in picks {
-            if kind == Kind::Key {
-                self.keys += 1;
-                if self.role == Role::Thief {
-                    let m = format!("Kunci ditemukan! {}/{}", self.keys, KEYS_NEEDED);
-                    self.say(&m, 2.0);
+        if kind == Kind::Key {
+            self.keys += 1;
+            if self.role == Role::Thief {
+                let m = format!("Kunci ditemukan! {}/{}", self.keys, KEYS_NEEDED);
+                self.say(&m, 2.0);
+            }
+        } else {
+            self.loot += kind.value();
+            if me == Some(ti) {
+                let m = format!("Dapat {} +{}", kind.name(), kind.value());
+                self.say(&m, 1.8);
+            }
+        }
+        self.sfx_at_z(Sfx::Pickup, pos, floor, z);
+        true
+    }
+
+    /// Bot mengambil barang yang sedang diincarnya setelah berdiri dekat sebentar.
+    pub fn update_pickups(&mut self, dt: f32) {
+        for ti in 0..self.thieves.len() {
+            if self.thieves[ti].human || !self.thieves[ti].alive {
+                continue;
+            }
+            if self.take_target(ti).is_some() {
+                self.thieves[ti].grab_t += dt;
+                if self.thieves[ti].grab_t > 0.35 {
+                    self.thieves[ti].grab_t = 0.0;
+                    self.take_item(ti);
                 }
             } else {
-                self.loot += kind.value();
-                if me == Some(ti) {
-                    let m = format!("Dapat {} +{}", kind.name(), kind.value());
-                    self.say(&m, 1.8);
-                }
+                self.thieves[ti].grab_t = 0.0;
             }
-            self.sfx_at_z(Sfx::Pickup, pos, floor, z);
         }
     }
 }
