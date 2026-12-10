@@ -25,6 +25,10 @@ build_targets = ["armv7-linux-androideabi", "aarch64-linux-android"]
 version_code = 1
 version_name = "0.1.0"
 
+# rotasi otomatis: layar hanya landscape, tetapi boleh terbalik (kiri/kanan) mengikuti sensor
+[package.metadata.android.activity_attributes]
+"android:screenOrientation" = "sensorLandscape"
+
 # wajib untuk mode LAN
 [[package.metadata.android.permission]]
 name = "android.permission.INTERNET"

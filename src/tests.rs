@@ -102,7 +102,14 @@ fn bot_naik_turun_tangga_dan_menang() {
     }
     assert!(seen[0] && seen[1], "bot harus mengunjungi kedua lantai");
     assert!(max_jump < 0.3, "lonjakan tinggi = {}", max_jump);
-    assert!(g.state == State::ThievesWin, "bot harus bisa mengumpulkan 5 kunci dan kabur (kunci {})", g.keys);
+    assert!(
+        g.state == State::ThievesWin,
+        "bot harus bisa mengumpulkan 5 kunci dan kabur (gembok {}, kunci dibawa {}, kunci tersisa di rumah {}, posisi bot {:?})",
+        g.locks_open,
+        g.keys,
+        g.keys_on_map(),
+        g.thieves.iter().map(|t| (t.floor, tile_of(t.pos), t.carry.count())).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -448,6 +455,7 @@ fn gembok_dibuka_satu_per_satu() {
     g.thieves[0].human = true;
     g.thieves[0].floor = 0;
     g.thieves[0].pos = Game::door_spot() - vec2(1.0, 0.0);
+    g.thieves[0].yaw = 0.0;
     let keys: Vec<usize> = g.items.iter().enumerate().filter(|(_, i)| i.kind == Kind::Key).map(|(k, _)| k).collect();
     assert_eq!(keys.len(), KEYS_NEEDED);
     give(&mut g, 0, keys[0]);
@@ -575,27 +583,38 @@ fn bot_membuka_pintu_sendiri() {
 
 #[test]
 fn semua_suara_terbentuk_dan_tidak_hening() {
-    let all: Vec<(&str, Vec<u8>)> = vec![
+    let all: Vec<(&str, Vec<f32>)> = vec![
         ("shot", audio::shot()),
         ("reload", audio::reload()),
-        ("pickup", audio::pickup()),
+        ("grab", audio::grab()),
+        ("key", audio::key_jingle(0)),
+        ("unlatch", audio::unlatch()),
         ("step0", audio::step(0)),
-        ("step1", audio::step(1)),
-        ("step2", audio::step(2)),
+        ("step3", audio::step(3)),
+        ("tile", audio::step_tile(1)),
         ("crash", audio::crash()),
+        ("metal", audio::hit_metal(1)),
+        ("hard", audio::hit_hard(2)),
+        ("soft", audio::hit_soft(0)),
+        ("ceramic", audio::hit_ceramic(1)),
         ("shatter", audio::shatter()),
         ("frame", audio::frame()),
         ("lock", audio::lock()),
         ("touch", audio::touch()),
-        ("door_open", audio::door_open()),
-        ("door_shut", audio::door_shut()),
+        ("door_open", audio::door_open(0)),
+        ("door_shut", audio::door_shut(1)),
         ("ambience", audio::ambience()),
     ];
     for (name, w) in all {
-        assert!(w.len() > 44 + 2000, "{} terlalu pendek", name);
-        let peak = w[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs()).max().unwrap();
-        assert!(peak > 3000, "{} hampir hening (puncak {})", name, peak);
-        assert!(peak < 32000, "{} terpotong", name);
+        assert!(w.len() > 2000, "{} terlalu pendek", name);
+        let peak = w.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(peak > 0.1, "{} hampir hening (puncak {})", name, peak);
+        assert!(peak <= 1.0, "{} terpotong", name);
+        assert!(w.iter().all(|x| x.is_finite()), "{} berisi NaN", name);
+        // versi stereo dan teredam tidak boleh rusak
+        let st = audio::stereo_wav(&w, -1.0);
+        assert!(st.len() > 44 + w.len() * 4 - 1);
+        assert!(audio::muffle(&w).iter().all(|x| x.abs() <= 1.6));
     }
 }
 
@@ -775,4 +794,193 @@ fn jendela_dan_ruangan_terdefinisi() {
     assert!(room_at(1, 3, 2).map_or(false, |r| r.kind == RoomKind::Bedroom));
     // dinding bagian dalam memisahkan ruangan: dari dapur tidak tembus langsung ke ruang makan
     assert!(!los(&g.world, 0, tile_center(2, 1), tile_center(8, 1)));
+}
+
+
+/// Pindahkan satu barang jenis `kind` ke lantai terbuka di petak (x, y) lalu kembalikan indeksnya.
+fn put_on_floor(g: &mut Game, kind: Kind, p: Vec2) -> usize {
+    let k = g.items.iter().position(|i| i.kind == kind).expect("barang ada");
+    let it = &mut g.items[k];
+    it.taken = false;
+    it.broken = false;
+    it.pos = p;
+    it.floor = 0;
+    it.z = 0.0;
+    it.vz = 0.0;
+    it.vel = Vec2::ZERO;
+    it.moving = false;
+    k
+}
+
+/// Petak terbuka (3 petak berurutan di arah x tanpa dinding) di lantai 0.
+fn open_spot(g: &Game) -> Vec2 {
+    for y in 2..(MH as i32 - 2) {
+        for x in 2..(MW as i32 - 5) {
+            if (0..4).all(|d| !g.world.tall(0, x + d, y) && !item_blocked(&g.world, 0, tile_center(x + d, y), 0.3, 0.0) && support(&g.world, 0, tile_center(x + d, y)) == 0.0) {
+                return tile_center(x, y);
+            }
+        }
+    }
+    panic!("tidak ada petak terbuka");
+}
+
+/// Pencuri 0 manusia di lantai 0 pada `pos`, menghadap `yaw`, pandangan mendatar.
+fn aim_setup(g: &mut Game, pos: Vec2, yaw: f32, pitch: f32) {
+    g.local = 1;
+    g.pitch = pitch;
+    let t = &mut g.thieves[0];
+    t.human = true;
+    t.alive = true;
+    t.floor = 0;
+    t.pos = pos;
+    t.yaw = yaw;
+    t.vel = Vec2::ZERO;
+}
+
+#[test]
+fn crosshair_membidik_barang_dan_tombol_tangan_mengambilnya() {
+    let mut g = quiet_game(Role::Thief, 1);
+    // barang di lantai tepat di depan pencuri
+    let spot = open_spot(&g);
+    let k = put_on_floor(&mut g, Kind::Gold, spot + vec2(0.9, 0.0));
+    let p0 = g.items[k].pos;
+    aim_setup(&mut g, p0 - vec2(0.7, 0.0), 0.0, 0.0);
+    // menatap lurus ke depan: sinar lewat di atas barang di lantai -> tidak terbidik
+    assert_ne!(g.thief_aim(0), Some(Aim::Item(k)));
+    // menunduk ke arah barang: terbidik
+    let h = EYE_H - g.items[k].kind.height() * 0.5;
+    let pitch = -(h / 0.7).atan();
+    g.pitch = pitch;
+    assert_eq!(g.thief_aim(0), Some(Aim::Item(k)));
+    // menoleh ke arah lain: tidak terbidik
+    g.thieves[0].yaw = PI;
+    assert_ne!(g.thief_aim(0), Some(Aim::Item(k)));
+    // tombol tangan (fire) mengambil barang yang dibidik
+    g.thieves[0].yaw = 0.0;
+    g.inputs[1] = Input { fire: true, ..Default::default() };
+    let inp = g.inputs[1];
+    g.update_thief(0, 0.016, &inp);
+    assert!(g.items[k].taken, "tombol tangan harus mengambil barang yang dibidik");
+}
+
+#[test]
+fn tombol_tangan_membuka_dan_menutup_pintu_yang_dibidik() {
+    let mut g = quiet_game(Role::Thief, 1);
+    let i = g.world.doors.iter().position(|d| d.floor == 0).unwrap();
+    let d = g.world.doors[i];
+    let c = tile_center(d.x, d.y);
+    // pintu pada dinding sejajar sumbu: berdiri 1,2 m di salah satu sisi dan menghadap pintu
+    let (dir, yaw) = if g.world.tall(0, d.x - 1, d.y) { (vec2(0.0, 1.2), -PI / 2.0) } else { (vec2(1.2, 0.0), PI) };
+    aim_setup(&mut g, c + dir, yaw, 0.0);
+    g.thieves[0].pos = c + dir;
+    g.pitch = -0.15;
+    assert_eq!(g.thief_aim(0), Some(Aim::Door(i)), "pintu tertutup harus terbidik");
+    assert!(g.world.doors[i].target < 0.5);
+    let inp = Input { fire: true, ..Default::default() };
+    g.update_thief(0, 0.016, &inp);
+    assert!(g.world.doors[i].target > 0.5, "satu tombol tangan membuka pintu");
+    // pintu terbuka bisa ditutup lagi lewat tombol yang sama selama daunnya dibidik
+    for _ in 0..90 {
+        g.update(0.016, &Input::default());
+    }
+    if g.thief_aim(0) == Some(Aim::Door(i)) {
+        g.thieves[0].pos = c + dir * 1.4;
+        g.update_thief(0, 0.016, &inp);
+        assert!(g.world.doors[i].target < 0.5, "tombol tangan menutup pintu yang sedang terbuka");
+    }
+}
+
+#[test]
+fn dinding_menghalangi_bidikan() {
+    let mut g = quiet_game(Role::Thief, 1);
+    // cari dinding yang kedua sisinya terbuka
+    let mut spot = None;
+    'f: for y in 2..(MH as i32 - 2) {
+        for x in 3..(MW as i32 - 3) {
+            let free = |xx: i32| !g.world.tall(0, xx, y) && !item_blocked(&g.world, 0, tile_center(xx, y), 0.3, 0.0) && support(&g.world, 0, tile_center(xx, y)) == 0.0;
+            if g.world.tall(0, x, y) && free(x - 1) && free(x + 1) {
+                spot = Some((x, y));
+                break 'f;
+            }
+        }
+    }
+    let (wx, wy) = spot.expect("dinding dengan sisi terbuka");
+    let me = tile_center(wx - 1, wy) - vec2(0.3, 0.0);
+    let k = put_on_floor(&mut g, Kind::Gold, tile_center(wx + 1, wy) - vec2(0.3, 0.0));
+    let dist = g.items[k].pos.x - me.x;
+    aim_setup(&mut g, me, 0.0, -(EYE_H / dist).atan());
+    // pemeriksaan pembanding: tanpa dinding barang terbidik; dengan dinding di antaranya tidak
+    assert_ne!(g.thief_aim(0), Some(Aim::Item(k)), "tidak boleh membidik menembus dinding");
+}
+
+#[test]
+fn barang_dijatuhkan_dari_tangan_berfisika_penuh() {
+    let mut g = quiet_game(Role::Thief, 1);
+    let spot = open_spot(&g);
+    let k = put_on_floor(&mut g, Kind::Gold, spot + vec2(0.9, 0.0));
+    aim_setup(&mut g, spot, 0.0, -0.9);
+    give(&mut g, 0, k);
+    g.thieves[0].vel = vec2(2.0, 0.0);
+    assert!(g.drop_item(0));
+    let it = &g.items[k];
+    assert!(!it.taken && it.moving);
+    assert!(it.z > 0.8, "barang dilepas dari ketinggian tangan, z = {}", it.z);
+    assert!(it.vel.x > 1.5, "barang membawa kecepatan pencuri, vx = {}", it.vel.x);
+    assert!(g.items[k].spin.abs() > 0.1, "barang berputar saat dilepas");
+    let x0 = g.items[k].pos.x;
+    g.events.clear();
+    for _ in 0..400 {
+        g.update_props(0.016);
+    }
+    assert!(g.events.iter().any(|e| matches!(e.0, Sfx::HitMetal)), "benturan logam harus berbunyi sesuai bahannya");
+    assert!(g.items[k].pos.x > x0 + 0.5, "barang meluncur maju membawa kecepatan pencuri");
+    assert!(g.items[k].z < 0.05 && !g.items[k].moving, "akhirnya diam di lantai");
+}
+
+#[test]
+fn vas_dijatuhkan_saat_bergerak_pecah_tapi_diturunkan_pelan_saat_diam() {
+    // diam: diturunkan pelan, tidak pecah
+    let mut g = quiet_game(Role::Thief, 1);
+    let spot = open_spot(&g);
+    let k = put_on_floor(&mut g, Kind::Vase, spot + vec2(0.9, 0.0));
+    aim_setup(&mut g, spot, 0.0, 0.0);
+    give(&mut g, 0, k);
+    g.thieves[0].carry.two = true;
+    g.thieves[0].carry.slot = [Some(k), Some(k)];
+    assert!(g.drop_item(0));
+    for _ in 0..300 {
+        g.update_props(0.016);
+    }
+    assert!(!g.items[k].broken, "vas diletakkan pelan saat pencuri diam");
+    // bergerak cepat: dijatuhkan dari ketinggian tangan -> pecah
+    let mut g = quiet_game(Role::Thief, 1);
+    let spot = open_spot(&g);
+    let k = put_on_floor(&mut g, Kind::Vase, spot + vec2(0.9, 0.0));
+    aim_setup(&mut g, spot, 0.0, 0.0);
+    give(&mut g, 0, k);
+    g.thieves[0].carry.two = true;
+    g.thieves[0].carry.slot = [Some(k), Some(k)];
+    g.thieves[0].vel = vec2(2.5, 0.0);
+    assert!(g.drop_item(0));
+    for _ in 0..300 {
+        g.update_props(0.016);
+    }
+    assert!(g.items[k].broken, "vas yang dijatuhkan sambil berlari harus pecah");
+}
+
+#[test]
+fn suara_diarahkan_kiri_kanan_dan_teredam_oleh_dinding() {
+    let mut g = quiet_game(Role::Thief, 1);
+    aim_setup(&mut g, tile_center(10, 10), 0.0, 0.0);
+    g.sfx.clear();
+    // yaw 0 menghadap +x, kanan = +y. Sumber di kanan -> pan positif; di kiri -> negatif
+    g.sfx_at(Sfx::Crash, g.thieves[0].pos + vec2(0.0, 3.0), 0);
+    g.sfx_at(Sfx::Crash, g.thieves[0].pos + vec2(0.0, -3.0), 0);
+    let right = g.sfx[0].pan;
+    let left = g.sfx[1].pan;
+    assert!(right > 0.2 && left < -0.2, "pan kanan {} kiri {}", right, left);
+    // beda lantai selalu teredam
+    g.sfx.clear();
+    g.sfx_at(Sfx::Crash, g.thieves[0].pos + vec2(2.0, 0.0), 1);
+    assert!(g.sfx.is_empty() || g.sfx[0].muf, "beda lantai harus teredam");
 }

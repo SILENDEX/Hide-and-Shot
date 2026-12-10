@@ -266,6 +266,7 @@ impl Lan {
                     g.host.pitch = p.pitch;
                 } else {
                     g.thieves[p.pid - 1].yaw = y;
+                    g.thieves[p.pid - 1].pitch = p.pitch;
                 }
             }
             g.inputs[p.pid] = p.inp;
@@ -367,6 +368,9 @@ impl Lan {
             g.host.feel = inp.feel;
         } else {
             g.thieves[self.pid - 1].yaw = self.yaw;
+            if inp.fire || inp.interact {
+                g.thieves[self.pid - 1].act_t = 0.4;
+            }
         }
         self.fire = self.fire.wrapping_add(inp.fire as u8);
         self.reload = self.reload.wrapping_add(inp.reload as u8);
@@ -383,6 +387,7 @@ impl Lan {
             it.phase += dt;
         }
         for t in g.thieves.iter_mut() {
+            t.act_t = (t.act_t - dt).max(0.0);
             if !t.alive {
                 t.dead_t += dt;
             }
@@ -415,15 +420,15 @@ impl Lan {
         }
         if self.screen == Screen::Play {
             let Some(role) = self.game.as_ref().map(|g| g.role) else { return true };
-            let inp = if mobile { read_touch(role, ts) } else { read_pc(last) };
+            let inp = if mobile { read_touch(role, ts) } else { read_pc(role, last, ts) };
             if self.server {
                 self.host_step(dt, &inp);
             } else {
                 self.client_step(dt, &inp);
             }
             let Some(g) = self.game.as_mut() else { return true };
-            for (s, v) in g.sfx.drain(..) {
-                sounds.play(s, v);
+            for c in g.sfx.drain(..) {
+                sounds.play(c);
             }
             g.render(mobile, ts);
             let done = g.state != State::Playing && g.end_t > 1.2;
@@ -531,9 +536,9 @@ impl Game {
         }
         let ev = &self.events[..self.events.len().min(12)];
         b.push(ev.len() as u8);
-        for (s, p, f, z) in ev {
+        for (s, p, f, z, g) in ev {
             pf(b, &[p.x, p.y]);
-            b.extend_from_slice(&[*s as u8, *f as u8, (z * 50.0).clamp(0.0, 255.0) as u8]);
+            b.extend_from_slice(&[*s as u8, *f as u8, (z * 50.0).clamp(0.0, 255.0) as u8, (g * 100.0).clamp(0.0, 255.0) as u8]);
         }
         b.extend_from_slice(&self.loot.to_le_bytes());
         b.extend_from_slice(&[self.keys as u8, self.kills as u8, self.state as u8]);
@@ -635,11 +640,19 @@ impl Game {
                 7 => Sfx::Lock,
                 9 => Sfx::DoorOpen,
                 10 => Sfx::DoorShut,
+                11 => Sfx::StepTile,
+                12 => Sfx::KeyJingle,
+                13 => Sfx::Unlatch,
+                14 => Sfx::HitMetal,
+                15 => Sfx::HitHard,
+                16 => Sfx::HitSoft,
+                17 => Sfx::HitCeramic,
                 _ => Sfx::Frame,
             };
             let floor = r.floor();
             let z = r.u8() as f32 / 50.0;
-            self.sfx_at_z(s, pos, floor, z);
+            let gain = r.u8() as f32 / 100.0;
+            self.sfx_at_zg(s, pos, floor, z, gain);
         }
         self.events.clear();
         self.loot = r.u32();

@@ -86,3 +86,20 @@ Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan
 - **Raba tuan rumah**: yang tersentuh tangan menjadi **titik kecil permanen** (satu sapuan = tiga baris titik, tiap kotak 12 cm hanya satu titik), sehingga letak dinding dan perabot bisa diingat. Dinding biru, perabot oranye, meja hijau, barang kuning.
 - **Inventori dua tangan**: pencuri hanya membawa 2 barang sekaligus (kunci juga). Vas, emas, dan karung memakai **kedua tangan**: tidak bisa lari, tidak bisa ganti slot (Q) atau mengambil barang lain sebelum dibuang (G). Makin berat bawaan makin lambat. Barang dibuang menjadi benda berfisika (diletakkan pelan, vas tidak pecah; bila pencuri tertembak semua bawaan jatuh dari tinggi tangan dan barang rapuh bisa pecah). Kunci tidak lagi bercahaya penanda, diambil manual, dan terpakai habis saat membuka gembok (harus dibawa ke pintu, maksimal dua kunci per perjalanan). Gemerincing kunci terdengar tuan rumah. Harta dihitung dari yang sedang dibawa.
 - Layar sentuh: tombol BUANG dan GANTI ditambahkan untuk pencuri.
+
+
+## Pembaruan: tangan, crosshair, fisika, suara, cahaya
+
+- **Satu tombol tangan + crosshair (pencuri).** Titik di tengah layar membidik dengan sinar dari mata. Yang terbidik dan terjangkau
+  (barang, daun pintu, gembok pintu utama) disorot dan diberi petunjuk. Klik / Spasi / E / F (PC) atau ikon tangan (HP) = ambil barang
+  atau buka/tutup pintu; tahan di pintu depan = buka gembok. Dinding dan pintu tertutup menghalangi bidikan.
+  Tuan rumah: tahan tombol tangan = meraba, ketuk = buka/tutup pintu di depan (tombol PINTU terpisah dihapus).
+- **Tangan pencuri.** Telapak, empat jari, dan ibu jari dengan pegangan berbeda per barang (kunci dijepit, laptop/kotak/jam ditopang
+  telapak, kristal digenggam dari bawah, piala dicengkeram di batangnya, vas dipegang kedua sisi, emas ditopang dari bawah, karung dipeluk).
+  Tangan kosong meraih ke depan saat tombol tangan ditekan. Pemain lain ikut melihat barang yang dibawa pencuri.
+- **Fisika menjatuhkan barang (G / BUANG).** Barang dilepas dari ketinggian tangan dengan kecepatan pencuri, berputar, memantul, meluncur.
+  Vas/kristal pecah bila dijatuhkan sambil bergerak; bila pencuri diam, barang rapuh diturunkan pelan.
+- **Suara.** Rekaman asli (Kenney Impact Sounds, CC0, folder `assets/snd`) untuk langkah kayu/keramik dan benturan logam, kayu, kain, keramik, kaca, ditambah lapisan sintesis tipis. Gema ruangan, suara menurut bahan (logam, kayu, kain/koin, keramik), langkah kayu dan keramik, gemerincing kunci, gembok,
+  suasana malam (jangkrik, kulkas, angin). Suara berarah kiri-kanan (stereo) dan teredam bila terhalang dinding, jauh, atau beda lantai.
+- **Android otomatis landscape** (`sensorLandscape`, boleh terbalik kiri/kanan mengikuti sensor) lewat `Cargo.toml`.
+- **Cahaya.** Warna hangat di dekat lampu dan kebiruan di tepi gelap, kurva gamma, dan sisi benda yang menghadap lampu lebih terang.

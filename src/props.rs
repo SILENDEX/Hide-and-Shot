@@ -78,6 +78,29 @@ impl Kind {
     pub fn two_handed(self) -> bool {
         matches!(self, Kind::Vase | Kind::Gold | Kind::Sack)
     }
+    /// Tinggi bentuk barang (untuk bidikan crosshair dan posisi tangan).
+    pub fn height(self) -> f32 {
+        match self {
+            Kind::Key => 0.07,
+            Kind::Vase => 0.51,
+            Kind::Crystal => 0.38,
+            Kind::Gold => 0.1,
+            Kind::Laptop => 0.05,
+            Kind::Jewel => 0.17,
+            Kind::Trophy => 0.34,
+            Kind::Clock => 0.22,
+            Kind::Sack => 0.42,
+        }
+    }
+    /// Bahan barang: menentukan bunyi saat jatuh. 0 logam, 1 kayu/plastik keras, 2 kain/lunak, 3 keramik/kaca.
+    pub fn material(self) -> u8 {
+        match self {
+            Kind::Key | Kind::Gold | Kind::Trophy => 0,
+            Kind::Laptop | Kind::Jewel | Kind::Clock => 1,
+            Kind::Sack => 2,
+            Kind::Vase | Kind::Crystal => 3,
+        }
+    }
     pub fn radius(self) -> f32 {
         match self {
             Kind::Key => 0.1,
@@ -149,6 +172,8 @@ pub struct Item {
     pub phase: f32,
     pub knock_cd: f32,
     pub snd_cd: f32,
+    /// putaran barang (rad/detik) saat terlempar atau dijatuhkan
+    pub spin: f32,
 }
 
 impl Item {
@@ -169,6 +194,7 @@ impl Item {
             phase: 0.0,
             knock_cd: 0.0,
             snd_cd: 0.0,
+            spin: 0.0,
         }
     }
     pub fn world_z(&self) -> f32 {
@@ -183,9 +209,21 @@ impl Item {
             self.vel *= 7.0 / sp;
         }
         self.vz += up / (0.5 + m * 0.15);
+        self.spin += (rand::gen_range(-1.0f32, 1.0)) * (mag / (1.0 + m * 0.4)).min(7.0);
         self.moving = true;
         self.knock_cd = 0.5;
     }
+}
+
+/// Cara barang dilepas dari tangan.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Release {
+    /// diturunkan pelan
+    Place,
+    /// dijatuhkan dari ketinggian tangan dengan kecepatan pencuri
+    Drop,
+    /// terlempar saat pencuri tertembak
+    Spill,
 }
 
 // ---------------------------------------------------------------- inventori pencuri
@@ -212,6 +250,13 @@ impl Carry {
 
 // ---------------------------------------------------------------- fisika barang
 
+/// Kejadian fisika dalam satu langkah (dikumpulkan dulu karena `self.items` sedang dipinjam).
+enum Fx {
+    Noise(Vec2, usize, u8, f32),
+    Break(Vec2, usize, f32, Kind),
+    Impact(Vec2, usize, f32, Kind, f32),
+}
+
 /// Tinggi permukaan penyangga di bawah titik p: meja atau lantai.
 pub fn support(world: &World, f: usize, p: Vec2) -> f32 {
     let (tx, ty) = tile_of(p);
@@ -224,7 +269,7 @@ pub fn support(world: &World, f: usize, p: Vec2) -> f32 {
     world.furn_surface(f, p).unwrap_or(0.0)
 }
 
-fn item_blocked(world: &World, f: usize, p: Vec2, r: f32, z: f32) -> bool {
+pub fn item_blocked(world: &World, f: usize, p: Vec2, r: f32, z: f32) -> bool {
     for (dx, dy) in [(-r, -r), (r, -r), (-r, r), (r, r)] {
         let q = vec2(p.x + dx, p.y + dy);
         let (tx, ty) = tile_of(q);
@@ -298,6 +343,18 @@ pub fn step_item(world: &World, it: &mut Item, dt: f32) -> Hit {
     }
     it.vel = v;
     let surf = support(world, it.floor, it.pos);
+    // barang berputar di udara dan melambat saat meluncur di lantai
+    if it.spin != 0.0 {
+        let airborne = it.z > surf + 1e-3;
+        if !(k.tall() && it.tilt > 0.05) {
+            it.yaw += it.spin * dt;
+        }
+        let damp = if airborne { 0.15 } else { 3.0 + 4.0 * k.grip() };
+        it.spin *= (-damp * dt).exp();
+        if it.spin.abs() < 0.08 {
+            it.spin = 0.0;
+        }
+    }
     if it.z > surf + 1e-3 || it.vz > 0.0 {
         it.vz -= GRAV * dt;
         it.z += it.vz * dt;
@@ -334,8 +391,9 @@ pub fn step_item(world: &World, it: &mut Item, dt: f32) -> Hit {
         it.tilt = (it.tilt + dt * 4.0).min(1.45);
     }
     let settled = !k.tall() || it.tilt < 0.05 || it.tilt >= 1.45;
-    if grounded && settled && it.vel.length() < 0.03 {
+    if grounded && settled && it.vel.length() < 0.03 && it.spin.abs() < 0.3 {
         it.vel = Vec2::ZERO;
+        it.spin = 0.0;
         it.moving = false;
     }
     hit
@@ -545,6 +603,11 @@ pub fn lathe(base: Vec3, up: Vec3, side: Vec3, prof: &[(f32, f32)], cols: &[Colo
 }
 
 pub fn draw_item(it: &Item, fog: f32) {
+    draw_item_ex(it, fog, false);
+}
+
+/// `held`: barang sedang dipegang (laptop dilipat menutup).
+pub fn draw_item_ex(it: &Item, fog: f32, held: bool) {
     let k = it.kind;
     let base_y = it.floor as f32 * FLOOR_H;
     let r = k.radius();
@@ -604,11 +667,15 @@ pub fn draw_item(it: &Item, fog: f32) {
             let screen = sh(col(0.15, 0.35, 0.7));
             obox(at(0.0, 0.01, 0.0), side * 0.17, up * 0.01, fwd * 0.12, body, true);
             obox(at(0.0, 0.022, 0.0), side * 0.14, up * 0.002, fwd * 0.08, dark, true);
-            let su = (up * 0.955 - fwd * 0.296).normalize();
-            let nn = (fwd * 0.955 + up * 0.296).normalize();
-            let lid = at(0.0, 0.02, -0.11) + su * 0.11;
-            obox(lid, side * 0.17, su * 0.11, nn * 0.008, body, true);
-            obox(lid + nn * 0.009, side * 0.15, su * 0.095, nn * 0.002, screen, true);
+            if held {
+                obox(at(0.0, 0.034, 0.0), side * 0.17, up * 0.008, fwd * 0.12, body, true);
+            } else {
+                let su = (up * 0.955 - fwd * 0.296).normalize();
+                let nn = (fwd * 0.955 + up * 0.296).normalize();
+                let lid = at(0.0, 0.02, -0.11) + su * 0.11;
+                obox(lid, side * 0.17, su * 0.11, nn * 0.008, body, true);
+                obox(lid + nn * 0.009, side * 0.15, su * 0.095, nn * 0.002, screen, true);
+            }
         }
         Kind::Jewel => {
             let red = sh(col(0.55, 0.08, 0.15));
@@ -764,7 +831,7 @@ impl Game {
             }
         }
         // 2. fisika barang
-        let mut ev: Vec<(Vec2, usize, u8, f32, Option<Kind>)> = Vec::new();
+        let mut ev: Vec<Fx> = Vec::new();
         {
             let world = &self.world;
             for it in self.items.iter_mut() {
@@ -777,10 +844,11 @@ impl Game {
                 if it.kind.fragile() && (hit.floor > 2.4 || hit.wall > 3.5) {
                     it.broken = true;
                     it.moving = false;
-                    ev.push((it.pos, it.floor, 2, it.z, Some(it.kind)));
-                } else if (hit.floor > 1.2 || hit.wall > 2.2) && it.snd_cd <= 0.0 {
-                    it.snd_cd = 0.35;
-                    ev.push((it.pos, it.floor, 1, it.z, None));
+                    ev.push(Fx::Break(it.pos, it.floor, it.z, it.kind));
+                } else if (hit.floor > 0.7 || hit.wall > 1.8) && it.snd_cd <= 0.0 {
+                    it.snd_cd = 0.15;
+                    let strength = (hit.floor.max(hit.wall) / 5.0).clamp(0.2, 1.0);
+                    ev.push(Fx::Impact(it.pos, it.floor, it.z, it.kind, strength));
                 }
             }
         }
@@ -788,15 +856,35 @@ impl Game {
         for fr in self.frames.iter_mut() {
             if fr.fall_t >= FRAME_FALL_T && !fr.landed {
                 fr.landed = true;
-                ev.push((fr.pos + fr.n * 0.3, fr.floor, 3, 0.0, None));
+                ev.push(Fx::Noise(fr.pos + fr.n * 0.3, fr.floor, 3, 0.0));
             }
         }
-        for (p, f, kind, z, broke) in ev {
-            self.emit_noise_z(p, f, kind, 0.0, z);
-            if let Some(k) = broke {
-                self.on_break(k);
+        for e in ev {
+            match e {
+                Fx::Noise(p, f, kind, z) => self.emit_noise_z(p, f, kind, 0.0, z),
+                Fx::Break(p, f, z, k) => {
+                    self.emit_noise_z(p, f, 2, 0.0, z);
+                    self.on_break(k);
+                }
+                Fx::Impact(p, f, z, k, st) => self.emit_impact(p, f, z, k, st),
             }
         }
+    }
+
+    /// Barang membentur lantai / dinding: bunyi sesuai bahan dan kekerasan benturan, plus jejak suara untuk tuan rumah.
+    pub fn emit_impact(&mut self, pos: Vec2, floor: usize, z: f32, kind: Kind, strength: f32) {
+        self.noises.push(Noise { pos, floor, age: 0.0, life: 4.0, yaw: 0.0, kind: 1 });
+        let s = if kind == Kind::Key {
+            Sfx::KeyJingle
+        } else {
+            match kind.material() {
+                0 => Sfx::HitMetal,
+                1 => Sfx::HitHard,
+                2 => Sfx::HitSoft,
+                _ => Sfx::HitCeramic,
+            }
+        };
+        self.sfx_at_zg(s, pos, floor, z, 0.3 + 0.7 * strength);
     }
 
     /// Tembakan mengenai barang dan bingkai di sepanjang garis bidik.
@@ -849,7 +937,14 @@ impl Game {
     }
 
     /// Barang yang bisa diambil pencuri `ti` sekarang: terjangkau tangan dan menghadap ke arahnya.
+    #[allow(dead_code)]
     pub fn take_target(&self, ti: usize) -> Option<usize> {
+        self.take_target_where(ti, &|_| true)
+    }
+
+    /// Sama seperti `take_target`, tetapi hanya mempertimbangkan barang yang lolos `ok`
+    /// (bot tidak boleh terhalang barang lain yang tidak diinginkannya).
+    pub fn take_target_where(&self, ti: usize, ok: &dyn Fn(Kind) -> bool) -> Option<usize> {
         let t = &self.thieves[ti];
         if !t.alive {
             return None;
@@ -859,7 +954,7 @@ impl Game {
         let hand = vec3(t.pos.x, tz + 1.15, t.pos.y);
         let mut best: Option<(f32, usize)> = None;
         for (k, it) in self.items.iter().enumerate() {
-            if it.taken || it.broken || it.floor != floor_of_z(it.world_z()) {
+            if it.taken || it.broken || it.floor != floor_of_z(it.world_z()) || !ok(it.kind) {
                 continue;
             }
             let ip = vec3(it.pos.x, it.world_z() + 0.1, it.pos.y);
@@ -941,8 +1036,14 @@ impl Game {
 
     /// Pencuri `ti` mengambil barang terdekat di depannya (tombol AMBIL / klik).
     /// Hanya dua tangan: barang besar memakai kedua tangan, dan barang tidak masuk bila tangan penuh.
+    #[allow(dead_code)]
     pub fn take_item(&mut self, ti: usize) -> bool {
         let Some(k) = self.take_target(ti) else { return false };
+        self.take_item_k(ti, k)
+    }
+
+    /// Ambil barang nomor `k` (sudah dipastikan terjangkau).
+    pub fn take_item_k(&mut self, ti: usize, k: usize) -> bool {
         let kind = self.items[k].kind;
         let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
         if !self.can_take_kind(ti, kind) {
@@ -993,31 +1094,65 @@ impl Game {
             };
             self.say(&m, 1.8);
         }
-        self.sfx_at_z(Sfx::Pickup, pos, floor, z);
+        let snd = if kind == Kind::Key { Sfx::KeyJingle } else { Sfx::Pickup };
+        self.sfx_at_z(snd, pos, floor, z);
         true
     }
 
-    /// Letakkan barang di slot `s` milik pencuri `ti` ke dunia dengan fisika (jatuh, menggelinding, bisa pecah).
-    fn put_down(&mut self, ti: usize, s: usize, gently: bool) {
-        let Some(k) = self.thieves[ti].carry.slot[s] else { return };
-        let (tp, tf, yaw) = (self.thieves[ti].pos, self.thieves[ti].floor, self.thieves[ti].yaw);
+    /// Lepaskan barang di slot `s` milik pencuri `ti` ke dunia dengan fisika sungguhan:
+    /// jatuh dari ketinggian tangan, membawa kecepatan pencuri, berputar, memantul, menggelinding, bisa pecah.
+    fn put_down(&mut self, ti: usize, s: usize, mode: Release) -> Release {
+        let Some(k) = self.thieves[ti].carry.slot[s] else { return mode };
+        let (tp, tf, yaw, tvel) = (self.thieves[ti].pos, self.thieves[ti].floor, self.thieves[ti].yaw, self.thieves[ti].vel);
         let fwd = vec2(yaw.cos(), yaw.sin());
-        let r = self.items[k].kind.radius();
-        let mut pos = tp + fwd * 0.5;
+        let kind = self.items[k].kind;
+        let r = kind.radius();
+        // berdiri diam sambil memegang barang rapuh: orang pasti menurunkannya pelan-pelan
+        let mode = if mode == Release::Drop && kind.fragile() && tvel.length() < 0.3 { Release::Place } else { mode };
         let z0 = elev(tp, tf) - tf as f32 * FLOOR_H;
-        if item_blocked(&self.world, tf, pos, r, 0.0) {
+        let ahead = match mode {
+            Release::Place => 0.55,
+            Release::Drop => 0.45,
+            Release::Spill => 0.15,
+        };
+        let hand_z = z0 + if kind.two_handed() { 0.95 } else { 1.05 };
+        let mut pos = tp + fwd * ahead;
+        if item_blocked(&self.world, tf, pos, r, hand_z) {
             pos = tp;
         }
         let surf = support(&self.world, tf, pos);
+        let (z, vel, vz, spin) = match mode {
+            Release::Place => (surf + z0 + 0.14, fwd * 0.25, 0.0, 0.0),
+            Release::Drop => {
+                let sp = tvel.length();
+                (
+                    (surf + z0 + 0.05).max(hand_z),
+                    tvel * 0.85 + fwd * 0.9,
+                    0.0,
+                    rand::gen_range(0.4f32, 1.0) * if rand::gen_range(0, 2) == 0 { -1.0 } else { 1.0 } * (2.5 + sp),
+                )
+            }
+            Release::Spill => {
+                let a = rand::gen_range(0.0f32, 2.0 * PI);
+                let sp = rand::gen_range(0.6f32, 1.8);
+                (
+                    (surf + z0 + 0.05).max(hand_z + 0.1),
+                    tvel * 0.5 + vec2(a.cos(), a.sin()) * sp,
+                    rand::gen_range(0.4f32, 1.4),
+                    rand::gen_range(2.0f32, 6.0) * if rand::gen_range(0, 2) == 0 { -1.0 } else { 1.0 },
+                )
+            }
+        };
         {
             let it = &mut self.items[k];
             it.taken = false;
             it.pos = pos;
             it.floor = tf;
-            it.z = surf + z0 + if gently { 0.22 } else { 0.9 };
-            it.vz = 0.0;
+            it.z = z;
+            it.vz = vz;
             it.tilt = 0.0;
-            it.vel = if gently { fwd * 0.6 } else { fwd * 1.2 };
+            it.vel = vel;
+            it.spin = spin;
             it.moving = true;
             it.knock_cd = 0.4;
         }
@@ -1027,9 +1162,11 @@ impl Game {
             c.two = false;
             c.slot = [None, None];
         }
+        mode
     }
 
-    /// Buang barang yang sedang dipegang (tombol G / BUANG). Diletakkan pelan, jadi vas tidak langsung pecah.
+    /// Jatuhkan barang yang sedang dipegang (tombol G / BUANG). Barang jatuh dari tangan dengan fisika penuh;
+    /// barang rapuh diturunkan pelan bila pencuri berdiri diam.
     pub fn drop_item(&mut self, ti: usize) -> bool {
         if !self.thieves[ti].alive {
             return false;
@@ -1051,23 +1188,29 @@ impl Game {
             return false;
         };
         let k = c.slot[s].unwrap_or(0);
-        let (kind, pos, floor) = (self.items[k].kind, self.thieves[ti].pos, self.thieves[ti].floor);
-        self.put_down(ti, s, true);
+        let kind = self.items[k].kind;
+        // pemain menjatuhkan dari tangan dengan fisika penuh; bot menaruh barang pelan-pelan
+        let mode = if self.thieves[ti].human { Release::Drop } else { Release::Place };
+        let how = self.put_down(ti, s, mode);
         if kind == Kind::Key {
             self.keys = self.keys_carried();
         }
+        self.thieves[ti].act_t = 0.3;
         if me == Some(ti) {
-            let m = format!("{} diletakkan", kind.name());
+            let m = if how == Release::Place {
+                format!("{} diletakkan pelan", kind.name())
+            } else {
+                format!("{} dijatuhkan", kind.name())
+            };
             self.say(&m, 1.2);
         }
-        let _ = (pos, floor);
         true
     }
 
-    /// Semua bawaan jatuh (pencuri tertembak): dilepas dari ketinggian tangan sehingga barang rapuh bisa pecah.
+    /// Semua bawaan jatuh (pencuri tertembak): terlepas dari ketinggian tangan sehingga barang rapuh bisa pecah.
     pub fn drop_all(&mut self, ti: usize) {
         for s in 0..2 {
-            self.put_down(ti, s, false);
+            self.put_down(ti, s, Release::Spill);
         }
         self.thieves[ti].carry = Carry::default();
         self.keys = self.keys_carried();
@@ -1122,18 +1265,173 @@ impl Game {
             if self.thieves[ti].human || !self.thieves[ti].alive {
                 continue;
             }
-            let wanted = match self.take_target(ti) {
-                Some(k) => self.bot_wants(ti, self.items[k].kind),
-                None => false,
-            };
-            if wanted {
+            let wanted = self.take_target_where(ti, &|kind| self.bot_wants(ti, kind));
+            if let Some(k) = wanted {
                 self.thieves[ti].grab_t += dt;
                 if self.thieves[ti].grab_t > 0.35 {
                     self.thieves[ti].grab_t = 0.0;
-                    self.take_item(ti);
+                    self.take_item_k(ti, k);
                 }
             } else {
                 self.thieves[ti].grab_t = 0.0;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bidikan crosshair (satu tombol tangan)
+
+/// Jangkauan tangan pencuri dari mata: barang (menunduk untuk barang di lantai) dan pintu.
+pub const REACH_ITEM: f32 = 1.65;
+pub const REACH_DOOR: f32 = 1.8;
+/// Tinggi mata pencuri di atas lantai.
+pub const EYE_H: f32 = 1.5;
+
+/// Apa yang sedang dibidik crosshair pencuri.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Aim {
+    Item(usize),
+    Door(usize),
+    /// gembok pintu utama (tombol tangan ditahan)
+    Lock,
+}
+
+impl Game {
+    /// Kemiringan pandang pencuri `ti`: pemain lokal memakai `self.pitch`, pemain LAN dikirim lewat paket input.
+    pub fn thief_pitch(&self, ti: usize) -> f32 {
+        if self.local == ti + 1 {
+            self.pitch
+        } else {
+            self.thieves[ti].pitch
+        }
+    }
+
+    /// Sinar pandang dari mata pencuri (titik awal, arah).
+    pub fn eye_ray(&self, ti: usize) -> (Vec3, Vec3) {
+        let t = &self.thieves[ti];
+        let p = self.thief_pitch(ti);
+        let eye = vec3(t.pos.x, elev(t.pos, t.floor) + EYE_H, t.pos.y);
+        let dir = vec3(t.yaw.cos() * p.cos(), p.sin(), t.yaw.sin() * p.cos());
+        (eye, dir)
+    }
+
+    /// Dinding / pintu tertutup menghalangi sinar dari `eye` sejauh `t_end`?
+    fn ray_blocked(&self, f: usize, eye: Vec3, dir: Vec3, t_end: f32, skip: Option<(i32, i32)>) -> bool {
+        let mut s = 0.15;
+        while s < t_end {
+            let p = eye + dir * s;
+            let q = vec2(p.x, p.z);
+            let tl = tile_of(q);
+            if Some(tl) != skip && (self.world.tall(f, tl.0, tl.1) || self.world.door_sight(f, q)) {
+                return true;
+            }
+            s += 0.1;
+        }
+        false
+    }
+
+    /// Yang dibidik crosshair pencuri `ti`: sinar dari mata mengenai barang (bola kecil di sekitarnya),
+    /// daun pintu, atau gembok pintu utama. Yang terdekat di sepanjang sinar yang dipilih.
+    pub fn thief_aim(&self, ti: usize) -> Option<Aim> {
+        let t = &self.thieves[ti];
+        if !t.alive {
+            return None;
+        }
+        let (eye, dir) = self.eye_ray(ti);
+        let mut best: Option<(f32, Aim)> = None;
+        for (k, it) in self.items.iter().enumerate() {
+            if it.taken || it.broken || it.used || it.floor != t.floor {
+                continue;
+            }
+            let h = it.kind.height();
+            let c = vec3(it.pos.x, it.world_z() + h * 0.5, it.pos.y);
+            let rel = c - eye;
+            let along = rel.dot(dir);
+            if along < 0.05 || along > REACH_ITEM {
+                continue;
+            }
+            let off = (rel - dir * along).length();
+            let rad = it.kind.radius().max(h * 0.5) + 0.06 + along * 0.05;
+            if off > rad || self.ray_blocked(t.floor, eye, dir, along, None) {
+                continue;
+            }
+            if best.map_or(true, |b| along < b.0) {
+                best = Some((along, Aim::Item(k)));
+            }
+        }
+        for (i, d) in self.world.doors.iter().enumerate() {
+            if d.floor != t.floor {
+                continue;
+            }
+            let base = d.floor as f32 * FLOOR_H;
+            let (a, b) = (d.hinge(), d.tip());
+            let mut s = 0.2;
+            while s <= REACH_DOOR {
+                let p = eye + dir * s;
+                let q = vec2(p.x, p.z);
+                let tl = tile_of(q);
+                if tl != (d.x, d.y) && (self.world.tall(d.floor, tl.0, tl.1) || self.world.door_sight(d.floor, q)) {
+                    break;
+                }
+                let hy = p.y - base;
+                if hy > 0.0 && hy < 2.1 && seg_dist(q, a, b) < 0.16 {
+                    if best.map_or(true, |bb| s < bb.0) {
+                        best = Some((s, Aim::Door(i)));
+                    }
+                    break;
+                }
+                s += 0.05;
+            }
+        }
+        if best.is_none() && self.locks_open < KEYS_NEEDED && self.near_door(t.pos, t.floor) {
+            let to = Game::door_spot() - t.pos;
+            let fwd = vec2(t.yaw.cos(), t.yaw.sin());
+            if to.length() < 0.01 || to.normalize().dot(fwd) > 0.55 {
+                return Some(Aim::Lock);
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Satu tombol tangan: apa pun yang dibidik crosshair (ambil barang atau buka/tutup pintu).
+    pub fn hand_action(&mut self, ti: usize) -> bool {
+        let Some(aim) = self.thief_aim(ti) else { return false };
+        match aim {
+            Aim::Item(k) => {
+                self.thieves[ti].act_t = 0.35;
+                self.take_item_k(ti, k)
+            }
+            Aim::Door(i) => {
+                self.thieves[ti].act_t = 0.45;
+                let p = self.thieves[ti].pos;
+                self.toggle_door(i, p);
+                true
+            }
+            Aim::Lock => false,
+        }
+    }
+
+    /// Teks petunjuk di bawah crosshair dan apakah aksinya bisa dilakukan sekarang.
+    pub fn aim_label(&self, ti: usize) -> Option<(String, bool)> {
+        match self.thief_aim(ti)? {
+            Aim::Item(k) => {
+                let kind = self.items[k].kind;
+                if self.can_take_kind(ti, kind) {
+                    Some((format!("Ambil {}", kind.name()), true))
+                } else {
+                    Some((format!("{} (tangan penuh)", kind.name()), false))
+                }
+            }
+            Aim::Door(i) => {
+                let open = self.world.doors[i].target > 0.5;
+                Some((if open { "Tutup pintu" } else { "Buka pintu" }.to_string(), true))
+            }
+            Aim::Lock => {
+                if self.keys_of(ti) > 0 {
+                    Some(("Tahan untuk membuka gembok".to_string(), true))
+                } else {
+                    Some(("Gembok terkunci: butuh kunci".to_string(), false))
+                }
             }
         }
     }

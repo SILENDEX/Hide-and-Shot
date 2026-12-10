@@ -640,7 +640,7 @@ impl Door {
     }
 }
 
-fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+pub fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
@@ -1024,7 +1024,13 @@ impl Game {
             }
         }
         let Some((_, i)) = best else { return };
+        self.toggle_door(i, pos);
+    }
+
+    /// Buka atau tutup pintu nomor `i` (dari posisi `pos`: daun berayun menjauhi orang yang membukanya).
+    pub fn toggle_door(&mut self, i: usize, pos: Vec2) {
         let d = self.world.doors[i];
+        let floor = d.floor;
         let c = tile_center(d.x, d.y);
         if d.target > 0.5 {
             // tidak menutup pintu bila ada orang di ambangnya
@@ -1086,7 +1092,7 @@ impl Game {
             if !t.alive || !self.near_door(t.pos, t.floor) {
                 continue;
             }
-            let wants = if t.human { self.inputs[i + 1].feel } else { true };
+            let wants = if t.human { self.inputs[i + 1].feel && self.thief_aim(i) == Some(Aim::Lock) } else { true };
             // hanya pencuri yang MEMBAWA kunci di tangannya yang bisa membuka gembok
             if wants && self.keys_of(i) > 0 {
                 worker = Some(i);
@@ -1112,7 +1118,7 @@ impl Game {
             }
             self.locks_open += 1;
             let (p, f) = (Game::door_spot() - vec2(0.6, 0.0), 0);
-            self.sfx_at_z(Sfx::Pickup, p, f, 1.2);
+            self.sfx_at_z(Sfx::Unlatch, p, f, 1.2);
             if self.locks_open >= KEYS_NEEDED {
                 self.say("Semua gembok terbuka! Kabur lewat pintu!", 3.0);
             } else {
@@ -1262,7 +1268,7 @@ impl Game {
         }
         if self.touch_cd <= 0.0 {
             self.touch_cd = 0.32;
-            self.sfx.push((Sfx::Touch, 0.55));
+            self.sfx.push(Cue { s: Sfx::Touch, vol: 0.55, pan: 0.0, muf: false });
         }
     }
 

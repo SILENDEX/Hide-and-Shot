@@ -8,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::f32::consts::PI;
 
 mod audio;
+mod samples;
 mod house;
 mod net;
 mod tex;
@@ -367,6 +368,23 @@ enum Sfx {
     Touch,
     DoorOpen,
     DoorShut,
+    StepTile,
+    KeyJingle,
+    Unlatch,
+    HitMetal,
+    HitHard,
+    HitSoft,
+    HitCeramic,
+}
+
+/// Satu suara yang akan diputar: sudah dihitung volume, arah kiri-kanan (-1..1) dan apakah teredam
+/// (jauh, terhalang dinding, atau beda lantai).
+#[derive(Clone, Copy)]
+struct Cue {
+    s: Sfx,
+    vol: f32,
+    pan: f32,
+    muf: bool,
 }
 
 /// kind: 0 langkah kaki, 1 barang jatuh, 2 kaca pecah (barang / lampu), 3 bingkai jatuh, 4 bunyi gembok
@@ -401,6 +419,10 @@ struct Thief {
     dead_t: f32,
     /// barang yang dibawa (dua tangan)
     carry: Carry,
+    /// kemiringan pandang (untuk bidikan crosshair; pemain LAN mengirimnya lewat paket input)
+    pitch: f32,
+    /// sisa waktu animasi tangan meraih / mendorong (detik)
+    act_t: f32,
 }
 struct Host {
     pos: Vec2,
@@ -469,13 +491,14 @@ struct Game {
     msg: String,
     msg_t: f32,
     pitch: f32,
-    sfx: Vec<(Sfx, f32)>,
+    sfx: Vec<Cue>,
     time: f32,
     kills: usize,
     end_t: f32,
     local: usize,       // 0 = tuan rumah, 1.. = pencuri ke-(n-1)
     inputs: [Input; 11], // input tiap pemain (indeks sama dengan `local`)
-    events: Vec<(Sfx, Vec2, usize, f32)>,
+    /// (suara, posisi, lantai, tinggi, kekerasan 0..1) untuk disiarkan ke pemain LAN
+    events: Vec<(Sfx, Vec2, usize, f32, f32)>,
     lamps: Vec<Lamp>,
     /// gembok pintu yang sudah terbuka (satu per satu) dan kemajuan gembok yang sedang dibuka
     locks_open: usize,
@@ -587,6 +610,8 @@ impl Game {
                 gait: 0.0,
                 dead_t: 0.0,
                 carry: Carry::default(),
+                pitch: 0.0,
+                act_t: 0.0,
             });
         }
         let host = Host {
@@ -661,29 +686,52 @@ impl Game {
             (t.pos, elev(t.pos, t.floor))
         }
     }
+    fn listener_yaw(&self) -> f32 {
+        if self.role == Role::Host {
+            self.host.yaw
+        } else {
+            self.thieves[self.view_thief()].yaw
+        }
+    }
     fn sfx_at(&mut self, s: Sfx, pos: Vec2, floor: usize) {
         self.sfx_at_z(s, pos, floor, 0.0);
     }
     /// `z` = tinggi sumber suara di atas lantai (dipakai untuk serpihan kaca).
     fn sfx_at_z(&mut self, s: Sfx, pos: Vec2, floor: usize, z: f32) {
-        self.events.push((s, pos, floor, z));
+        self.sfx_at_zg(s, pos, floor, z, 1.0);
+    }
+    /// Seperti `sfx_at_z` dengan `gain` (0..1) untuk benturan lemah / keras.
+    /// Suara dihitung sebagai di dunia nyata: makin jauh makin pelan, datang dari arah sumbernya
+    /// (kiri/kanan), dan teredam bila terhalang dinding, pintu tertutup, atau beda lantai.
+    fn sfx_at_zg(&mut self, s: Sfx, pos: Vec2, floor: usize, z: f32, gain: f32) {
+        self.events.push((s, pos, floor, z, gain));
         if matches!(s, Sfx::Shatter) {
             self.spawn_shards(pos, floor, z);
         }
         let (lp, lz) = self.listener();
-        let d = (pos - lp).length();
+        let lf = floor_of_z(lz);
+        let rel = pos - lp;
+        let d = rel.length();
         let mut vol = (1.0 - d / 28.0).clamp(0.0, 1.0);
-        if (elev(pos, floor) - lz).abs() > 2.0 {
-            vol *= 0.4;
+        vol = vol * vol * (3.0 - 2.0 * vol) * gain;
+        let other_floor = (elev(pos, floor) - lz).abs() > 2.0;
+        if other_floor {
+            vol *= 0.45;
         }
         if self.role == Role::Host {
             vol = (vol * 1.3).min(1.0);
         }
-        if matches!(s, Sfx::Lock) {
+        if matches!(s, Sfx::Lock | Sfx::Unlatch) {
             vol *= 0.8;
         }
+        let ly = self.listener_yaw();
+        let right = vec2(-ly.sin(), ly.cos());
+        let pan = if d < 0.5 { 0.0 } else { (rel / d).dot(right) * (d / (d + 1.2)) };
+        let pan = (pan * 2.0).round() / 2.0;
+        let muf = d > 0.8
+            && (other_floor || lf != floor || d > 15.0 || !los(&self.world, floor, lp, pos));
         if vol > 0.03 {
-            self.sfx.push((s, vol));
+            self.sfx.push(Cue { s, vol, pan, muf });
         }
     }
     fn emit_noise(&mut self, pos: Vec2, floor: usize, kind: u8, yaw: f32) {
@@ -699,8 +747,15 @@ impl Game {
             _ => 6.0,
         };
         self.noises.push(Noise { pos, floor, age: 0.0, life, yaw, kind });
+        let (nx, ny) = tile_of(pos);
         let sfx = match kind {
-            0 => Sfx::Step,
+            0 => {
+                if style_at(floor, nx, ny).tiled {
+                    Sfx::StepTile
+                } else {
+                    Sfx::Step
+                }
+            }
             1 => Sfx::Crash,
             2 => Sfx::Shatter,
             4 => Sfx::Lock,
@@ -1127,6 +1182,7 @@ impl Game {
         if !self.thieves[i].alive {
             return;
         }
+        self.thieves[i].act_t = (self.thieves[i].act_t - dt).max(0.0);
         let human = self.thieves[i].human;
         let dir;
         let run;
@@ -1144,18 +1200,18 @@ impl Game {
             }
             dir = d;
             run = inp.run;
-            if inp.fire {
-                self.take_item(i);
+            if self.local == i + 1 {
+                self.thieves[i].pitch = self.pitch;
+            }
+            // satu tombol tangan: ambil barang atau buka/tutup pintu, sesuai yang dibidik crosshair
+            if inp.fire || inp.interact {
+                self.hand_action(i);
             }
             if inp.drop {
                 self.drop_item(i);
             }
             if inp.swap {
                 self.swap_slot(i);
-            }
-            if inp.interact {
-                let (p, f) = (self.thieves[i].pos, self.thieves[i].floor);
-                self.use_door(p, f, yaw);
             }
         } else {
             let (p, f) = (self.thieves[i].pos, self.thieves[i].floor);
@@ -1332,6 +1388,18 @@ impl Game {
             }
         }
         let (cx, cy) = tile_of(vec2(cam.x, cam.z));
+        NEAR_LAMPS.with(|l| {
+            let mut l = l.borrow_mut();
+            l.clear();
+            for lamp in &self.lamps {
+                if lamp.on && floors.contains(&lamp.floor) {
+                    let lp = vec3(lamp.pos.x, lamp.floor as f32 * FLOOR_H + lamp.z(), lamp.pos.y);
+                    if (lp - cam).length() < 20.0 {
+                        l.push(lp);
+                    }
+                }
+            }
+        });
         let tx = tex::textures();
         let tp = tx.as_ref().map(|t| &t.plaster);
         let tg_ = tx.as_ref().map(|t| &t.grain);
@@ -1514,6 +1582,11 @@ impl Game {
                 recoil: 0.0,
                 reload: 0.0,
                 time: self.time,
+                hold: [
+                    t.carry.slot[0].filter(|_| t.alive).map(|k| self.items[k].kind),
+                    t.carry.slot[1].filter(|_| t.alive).map(|k| self.items[k].kind),
+                ],
+                two: t.carry.two,
             };
             draw_human(vec3(t.pos.x, tz, t.pos.y), &look, &pose, d, 1.0, true, false);
         }
@@ -1537,6 +1610,8 @@ impl Game {
                 recoil: (hs.flash / 0.15).clamp(0.0, 1.0),
                 reload: if hs.reload_t > 0.0 { (1.0 - hs.reload_t / 3.0).max(0.001) } else { 0.0 },
                 time: self.time,
+                hold: [None, None],
+                two: false,
             };
             draw_human(vec3(hs.pos.x, hz, hs.pos.y), &look, &pose, d, 1.0, true, true);
         }
@@ -1611,25 +1686,63 @@ impl Game {
             let t = &self.thieves[self.view_thief()];
             let sleeve = sc(Color::new(t.col.r * 0.8, t.col.g * 0.8, t.col.b * 0.8, 1.0));
             let glove = sc(Color::new(0.1, 0.1, 0.1, 1.0));
-            for sg in [-1.0f32, 1.0] {
-                let pl = ph + if sg > 0.0 { 0.0 } else { PI };
-                let sw = pl.sin() * 0.09 * g;
-                let hand = p(sg * 0.22 + bx, -0.25 + by + pl.cos() * 0.03 * g, 0.5 + sw);
-                limb(p(sg * 0.38, -0.45, 0.0), hand, 0.04, sleeve, true);
-                obox(hand, right * 0.035, upc * 0.03, front * 0.05, glove, true);
-            }
-            // barang yang dibawa: satu per tangan, barang besar di depan dada dengan dua tangan
+            let ff = vec3(t.yaw.cos(), 0.0, t.yaw.sin());
+            // posisi barang yang dibawa: satu per tangan, barang besar di depan dada dengan dua tangan
+            let mut shown: [Option<(Kind, Vec3)>; 2] = [None, None];
             for sl in 0..2usize {
                 let Some(k) = t.carry.slot[sl] else { continue };
                 let kind = self.items[k].kind;
-                let (x, y, z) = if t.carry.two {
-                    (0.0, -0.22, 0.62)
+                let lift = -0.1 - 0.55 * kind.height();
+                if t.carry.two {
+                    shown[0] = Some((kind, p(bx, lift - 0.03 + by, 0.64)));
                 } else {
-                    (if sl == 0 { -0.2 } else { 0.2 }, -0.17 + if t.carry.sel == sl { 0.06 } else { 0.0 }, 0.58)
-                };
-                let pos = p(x + bx, y + by, z);
-                let held = Item::new(kind, vec2(pos.x, pos.z), 0, pos.y, t.yaw);
-                draw_item(&held, 2.0);
+                    let x = if sl == 0 { -0.2 } else { 0.2 };
+                    let up = if t.carry.sel == sl { 0.06 } else { 0.0 };
+                    shown[sl] = Some((kind, p(x + bx, lift + up + by, 0.58)));
+                }
+            }
+            // tangan yang kosong meraih ke arah bidikan saat tombol tangan ditekan
+            let reach_hand = if t.act_t > 0.0 {
+                if shown[1].is_none() && !t.carry.two {
+                    Some(1usize)
+                } else if shown[0].is_none() {
+                    Some(0usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            for (ai, sg) in [-1.0f32, 1.0].iter().enumerate() {
+                let sg = *sg;
+                let shoulder = p(sg * 0.38, -0.45, 0.0);
+                let item = if t.carry.two { shown[0] } else { shown[ai] };
+                if let Some((kd, o)) = item {
+                    let gp = grip(kd, sg);
+                    let (wr, d, n, th) = hand_world(o, right, ff, &gp);
+                    limb(shoulder, wr, 0.04, sleeve, true);
+                    draw_hand(wr, d, n, th, gp.curl, gp.wrap, glove);
+                    continue;
+                }
+                let pl = ph + if sg > 0.0 { 0.0 } else { PI };
+                let sw = pl.sin() * 0.09 * g;
+                let mut hand = p(sg * 0.22 + bx, -0.25 + by + pl.cos() * 0.03 * g, 0.5 + sw);
+                let mut dir = (front + upc * 0.35).normalize();
+                let mut curl = 0.4;
+                if reach_hand == Some(ai) {
+                    let u = (1.0 - t.act_t / 0.4).clamp(0.0, 1.0);
+                    let ext = (u * PI).sin();
+                    hand = p(sg * 0.12, -0.22 + 0.1 * ext, 0.4 + 0.5 * ext);
+                    dir = (front + upc * 0.1).normalize();
+                    // jari terbuka saat meraih, menggenggam di ujung gerakan
+                    curl = if u < 0.5 { 0.1 } else { 0.1 + 0.8 * ((u - 0.5) * 2.0) };
+                }
+                limb(shoulder, hand, 0.04, sleeve, true);
+                draw_hand(hand, dir, right * -sg, upc, curl, 0.3, glove);
+            }
+            for it in shown.iter().flatten() {
+                let held = Item::new(it.0, vec2(it.1.x, it.1.z), 0, it.1.y, t.yaw);
+                draw_item_ex(&held, 2.0, true);
             }
         }
     }
@@ -1719,6 +1832,8 @@ impl Game {
                     recoil: 0.0,
                     reload: 0.0,
                     time: self.time,
+                    hold: [None, None],
+                    two: false,
                 };
                 draw_human(vec3(n.pos.x, nz, n.pos.y), &look, &pose, 0.0, a, false, false);
             } else {
@@ -1760,17 +1875,36 @@ impl Game {
                 recoil: 0.0,
                 reload: 0.0,
                 time: self.time,
+                hold: [None, None],
+                two: false,
             };
             draw_human(vec3(t.pos.x, tz, t.pos.y), &look, &pose, 0.0, a, false, false);
         }
     }
 
     fn draw_hud(&self, w: f32, h: f32, mobile: bool, ts: &Touchy, vf: usize) {
-        if self.role == Role::Thief && self.state == State::Playing {
+        if self.role == Role::Thief && self.state == State::Playing && self.thieves[self.view_thief()].alive {
+            // crosshair: titik + garis pendek; membesar dan berwarna saat membidik sesuatu yang bisa dijangkau tangan
             let vt = self.view_thief();
-            if let Some(k) = self.take_target(vt) {
-                let msg = format!("AMBIL {} ({})", self.items[k].kind.name(), if mobile { "tombol AMBIL" } else { "klik / spasi" });
-                text_c(&msg, w / 2.0, h * 0.66, h * 0.04, Color::new(1.0, 0.95, 0.6, 1.0));
+            let c = vec2(w / 2.0, h / 2.0);
+            let aim = self.aim_label(vt);
+            let base = Color::new(1.0, 1.0, 1.0, 0.7);
+            let (col, gap) = match &aim {
+                Some((_, true)) => (Color::new(1.0, 0.92, 0.4, 1.0), h * 0.018),
+                Some((_, false)) => (Color::new(1.0, 0.4, 0.3, 1.0), h * 0.018),
+                None => (base, h * 0.012),
+            };
+            draw_circle(c.x, c.y, 2.0, col);
+            let len = h * 0.012;
+            for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                draw_line(c.x + dx * gap, c.y + dy * gap, c.x + dx * (gap + len), c.y + dy * (gap + len), 2.0, col);
+            }
+            if aim.is_some() {
+                draw_circle_lines(c.x, c.y, gap * 0.9, 1.5, col);
+            }
+            if let Some((txt, ok)) = aim {
+                let col = if ok { Color::new(1.0, 0.95, 0.6, 1.0) } else { Color::new(1.0, 0.55, 0.45, 1.0) };
+                text_c(&txt, c.x, c.y + h * 0.09, h * 0.038, col);
             }
         }
         let fs = h * 0.045;
@@ -1853,7 +1987,7 @@ impl Game {
                 text_c(&label, x + sw / 2.0, y0 + sh * 0.62, fs * 0.8, WHITE);
             }
             if !mobile {
-                text_c("[G] buang   [Q] ganti tangan   [F] pintu", w / 2.0, y0 - 8.0, fs * 0.65, LIGHTGRAY);
+                text_c("[Klik / E / F] tangan: ambil barang, buka pintu   [G] jatuhkan   [Q] ganti tangan", w / 2.0, y0 - 8.0, fs * 0.65, LIGHTGRAY);
             }
             if self.lock_prog > 0.0 {
                 // kemajuan membuka satu gembok
@@ -1944,7 +2078,41 @@ impl Game {
 
 fn shade(c: Color, d: f32) -> Color {
     let k = (1.0 - d / 15.0).clamp(0.04, 1.0);
-    Color::new(c.r * k, c.g * k, c.b * k, c.a)
+    // kurva gamma: cahaya jatuh lebih alami (terang dekat lampu, gelap cepat menjauh)
+    let kg = k.powf(1.2);
+    // bohlam pijar menghangatkan area terang; bayangan di tepi gelap condong kebiruan (cahaya bulan)
+    let m = ((k - 0.12) / 0.7).clamp(0.0, 1.0);
+    let m = m * m * (3.0 - 2.0 * m);
+    let tint = (0.72 + 0.28 * m, 0.82 + 0.08 * m, 1.0 - 0.24 * m);
+    Color::new(c.r * kg * tint.0, c.g * kg * tint.1, c.b * kg * tint.2, c.a)
+}
+
+thread_local! {
+    /// Lampu menyala di sekitar kamera (posisi dunia), diisi tiap frame di `draw_lit`.
+    static NEAR_LAMPS: std::cell::RefCell<Vec<Vec3>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// Terang sisi benda menurut arah lampu terdekat (0.35 .. 1.0): sisi yang menghadap lampu lebih terang,
+/// sisi membelakangi lampu lebih gelap, sehingga benda terlihat bervolume.
+fn face_light(center: Vec3, n: Vec3) -> f32 {
+    NEAR_LAMPS.with(|l| {
+        let l = l.borrow();
+        let mut dir = Vec3::ZERO;
+        for &lp in l.iter() {
+            let d = lp - center;
+            let len = d.length();
+            if len < 0.01 || len > 14.0 {
+                continue;
+            }
+            let wgt = (1.0 - len / 14.0).powi(2);
+            dir += d / len * wgt;
+        }
+        if dir.length() < 1e-3 {
+            return 0.7;
+        }
+        let ndl = n.dot(dir.normalize());
+        0.35 + 0.65 * (ndl * 0.5 + 0.5).powf(1.3)
+    })
 }
 
 // ---------------------------------------------------------------- model manusia (rig + animasi)
@@ -1966,7 +2134,9 @@ fn obox_t(c: Vec3, ax: Vec3, ay: Vec3, az: Vec3, col: Color, lit: bool, tx: Opti
         for sg in [-1.0f32, 1.0] {
             let n = axes[a] * sg;
             let k = if lit {
-                0.45 + 0.55 * (n.normalize_or_zero().dot(light) * 0.5 + 0.5)
+                let nn = n.normalize_or_zero();
+                let base = 0.45 + 0.55 * (nn.dot(light) * 0.5 + 0.5);
+                0.5 * base + 0.5 * face_light(c + n, nn) * 1.15
             } else {
                 1.0
             };
@@ -2002,6 +2172,77 @@ fn limb(a: Vec3, b: Vec3, w: f32, col: Color, lit: bool) {
     obox((a + b) * 0.5, ax, (d + ext * 2.0) * 0.5, az, col, lit);
 }
 
+/// Tangan berjari: telapak, empat jari yang menekuk bertahap, dan ibu jari.
+/// `dir` = arah jari saat lurus, `n` = arah telapak menghadap, `thumb` = arah ibu jari,
+/// `curl` 0..1 = kepalan jari, `wrap` 0..1 = ibu jari melingkar ke telapak.
+fn draw_hand(w: Vec3, dir: Vec3, n: Vec3, thumb: Vec3, curl: f32, wrap: f32, col: Color) {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return;
+    }
+    let n = (n - dir * n.dot(dir)).normalize_or_zero();
+    let th = (thumb - dir * thumb.dot(dir) - n * thumb.dot(n)).normalize_or_zero();
+    if n == Vec3::ZERO || th == Vec3::ZERO {
+        return;
+    }
+    obox(w + dir * 0.04, th * 0.037, n * 0.013, dir * 0.042, col, true);
+    let lens = [0.036f32, 0.04, 0.037, 0.03];
+    for (i, len) in lens.iter().enumerate() {
+        let base = w + dir * 0.082 + th * ((1.5 - i as f32) * 0.0235);
+        let mut p0 = base;
+        let mut ang = 0.0f32;
+        for (si, f) in [1.0f32, 0.75, 0.6].iter().enumerate() {
+            ang += curl * [1.15f32, 1.4, 1.0][si];
+            let d = dir * ang.cos() + n * ang.sin();
+            let p1 = p0 + d * (len * f);
+            limb(p0, p1, 0.02, col, true);
+            p0 = p1;
+        }
+    }
+    let td = (dir * 0.6 + th * 0.7 * (1.0 - wrap) + n * (0.2 + 0.7 * wrap)).normalize_or_zero();
+    let tb = w + dir * 0.03 + th * 0.04;
+    let t1 = tb + td * 0.035;
+    let td2 = (td + n * wrap * 0.6 - th * wrap * 0.2).normalize_or_zero();
+    limb(tb, t1, 0.022, col, true);
+    limb(t1, t1 + td2 * 0.03, 0.02, col, true);
+}
+
+/// Posisi tangan relatif terhadap barang (sumbu barang: x = kanan, y = atas, z = depan).
+#[derive(Clone, Copy)]
+struct HandPose {
+    w: Vec3,
+    dir: Vec3,
+    n: Vec3,
+    thumb: Vec3,
+    curl: f32,
+    wrap: f32,
+}
+
+/// Cara memegang tiap barang. `sgn` = -1 tangan kiri, +1 tangan kanan.
+/// Satu tangan: kunci dijepit, laptop/kotak/jam ditopang telapak, bola kristal digenggam dari bawah, piala dicengkeram di batangnya.
+/// Dua tangan: vas dipegang di kedua sisi perutnya, emas ditopang dari bawah, karung dipeluk.
+fn grip(kind: Kind, sgn: f32) -> HandPose {
+    let v = |x: f32, y: f32, z: f32| vec3(x, y, z);
+    let hp = |w: Vec3, dir: Vec3, n: Vec3, thumb: Vec3, curl: f32, wrap: f32| HandPose { w, dir, n, thumb, curl, wrap };
+    match kind {
+        Kind::Key => hp(v(sgn * 0.2, 0.03, 0.0), v(-sgn, 0.0, 0.0), v(0.0, -1.0, 0.0), v(0.0, 0.0, -1.0), 0.8, 0.8),
+        Kind::Laptop => hp(v(sgn * 0.02, -0.012, -0.2), v(0.0, 0.0, 1.0), v(0.0, 1.0, 0.0), v(-sgn, 0.0, 0.0), 0.12, 0.5),
+        Kind::Jewel => hp(v(0.0, -0.012, -0.17), v(0.0, 0.0, 1.0), v(0.0, 1.0, 0.0), v(-sgn, 0.0, 0.0), 0.3, 0.6),
+        Kind::Clock => hp(v(0.0, -0.012, -0.15), v(0.0, 0.0, 1.0), v(0.0, 1.0, 0.0), v(-sgn, 0.0, 0.0), 0.3, 0.5),
+        Kind::Crystal => hp(v(0.0, 0.0, -0.17), v(0.0, 0.25, 1.0), v(0.0, 1.0, 0.0), v(-sgn, 0.0, 0.0), 0.6, 0.5),
+        Kind::Trophy => hp(v(0.0, 0.1, -0.08), v(0.0, 0.0, 1.0), v(-sgn, 0.0, 0.0), v(0.0, 1.0, 0.0), 0.95, 0.9),
+        Kind::Vase => hp(v(sgn * 0.3, 0.2, -0.03), v(-sgn * 0.35, 0.2, 0.9), v(-sgn, 0.0, 0.0), v(0.0, 1.0, 0.0), 0.55, 0.5),
+        Kind::Gold => hp(v(sgn * 0.07, -0.012, -0.17), v(0.0, 0.0, 1.0), v(0.0, 1.0, 0.0), v(-sgn, 0.0, 0.0), 0.2, 0.3),
+        Kind::Sack => hp(v(sgn * 0.24, 0.12, -0.06), v(-sgn * 0.5, -0.15, 0.85), v(-sgn, 0.0, 0.0), v(0.0, 1.0, 0.0), 0.45, 0.4),
+    }
+}
+
+/// Ubah pose tangan dari sumbu barang ke dunia: titik asal barang `p`, kanan `side`, depan `fwd`.
+fn hand_world(p: Vec3, side: Vec3, fwd: Vec3, h: &HandPose) -> (Vec3, Vec3, Vec3, Vec3) {
+    let m = |a: Vec3| side * a.x + vec3(0.0, a.y, 0.0) + fwd * a.z;
+    (p + m(h.w), m(h.dir), m(h.n), m(h.thumb))
+}
+
 /// IK dua tulang: posisi siku untuk bahu s menuju tangan t.
 fn two_bone(s: Vec3, t: Vec3, l1: f32, l2: f32, pole: Vec3) -> Vec3 {
     let d = t - s;
@@ -2032,6 +2273,9 @@ struct Pose {
     recoil: f32,
     reload: f32,
     time: f32,
+    /// barang di tangan kiri / kanan; `two` = satu barang besar di kedua tangan
+    hold: [Option<Kind>; 2],
+    two: bool,
 }
 
 /// Manusia beranimasi: siklus jalan/lari (kaki, lengan, badan condong, bobbing),
@@ -2110,7 +2354,7 @@ fn draw_human(feet: Vec3, look: &Look, pose: &Pose, fog: f32, alpha: f32, lit: b
     let mut gun_o = Vec3::ZERO;
     let mut gd = Vec3::ZERO;
     let mut pump = 0.0f32;
-    let mut grip = Vec3::ZERO;
+    let mut grip_pt = Vec3::ZERO;
     let mut fore = Vec3::ZERO;
     if gun {
         let kick = pose.recoil.clamp(0.0, 1.0);
@@ -2126,7 +2370,7 @@ fn draw_human(feet: Vec3, look: &Look, pose: &Pose, fog: f32, alpha: f32, lit: b
         if rl > 0.8 && rl < 0.95 {
             pump = ((rl - 0.8) / 0.15 * PI).sin() * 0.12;
         }
-        grip = gun_o - gd * 0.05 - fu * 0.05;
+        grip_pt = gun_o - gd * 0.05 - fu * 0.05;
         fore = if rl > 0.0 && rl < 0.8 {
             gun_o + gd * 0.12 - fu * 0.12 + r * ((rl * 24.0).sin() * 0.03)
         } else {
@@ -2144,12 +2388,44 @@ fn draw_human(feet: Vec3, look: &Look, pose: &Pose, fog: f32, alpha: f32, lit: b
         }
     }
 
-    // lengan
-    for sg in [-1.0f32, 1.0] {
+    // lengan (tangan memegang barang bila ada)
+    let mut shown: Vec<(Kind, Vec3)> = Vec::new();
+    if !gun {
+        if pose.two {
+            if let Some(kd) = pose.hold[0] {
+                shown.push((kd, w(0.0, 0.98, 0.45)));
+            }
+        } else {
+            for (i, sg) in [-1.0f32, 1.0].iter().enumerate() {
+                if let Some(kd) = pose.hold[i] {
+                    shown.push((kd, w(sg * 0.2, 0.95, 0.4)));
+                }
+            }
+        }
+    }
+    let (fside, ffwd) = (vec3(-yaw.sin(), 0.0, yaw.cos()), vec3(yaw.cos(), 0.0, yaw.sin()));
+    for (ai, sg) in [-1.0f32, 1.0].iter().enumerate() {
+        let sg = *sg;
         let sh = w(sg * 0.21, sh_y - 0.03, chest_z - twist * sg);
+        let mut held: Option<(Vec3, Vec3, Vec3, Vec3, f32, f32)> = None;
+        if !gun {
+            let item = if pose.two {
+                pose.hold[0].map(|kd| (kd, shown[0].1))
+            } else {
+                pose.hold[ai].map(|kd| (kd, shown.iter().find(|(k2, _)| *k2 == kd).map(|x| x.1).unwrap_or(Vec3::ZERO)))
+            };
+            if let Some((kd, p)) = item {
+                let gp = grip(kd, sg);
+                let (wr, d, n, th) = hand_world(p, fside, ffwd, &gp);
+                held = Some((wr, d, n, th, gp.curl, gp.wrap));
+            }
+        }
         let (elbow, hand);
-        if gun {
-            hand = if sg > 0.0 { grip } else { fore };
+        if let Some((wr, ..)) = held {
+            hand = wr;
+            elbow = two_bone(sh, hand, 0.28, 0.26, -u + r * sg * 0.7);
+        } else if gun {
+            hand = if sg > 0.0 { grip_pt } else { fore };
             elbow = two_bone(sh, hand, 0.28, 0.26, -u + r * sg * 0.7);
         } else {
             let pl = p + if sg > 0.0 { 0.0 } else { PI };
@@ -2162,7 +2438,19 @@ fn draw_human(feet: Vec3, look: &Look, pose: &Pose, fog: f32, alpha: f32, lit: b
         }
         lb(sh, elbow, 0.05, shirt, lit);
         lb(elbow, hand, 0.042, shirt, lit);
-        obox(hand, r * 0.035, fu * 0.04, ff * 0.04, skin, lit);
+        if let Some((wr, d, n, th, cu, wp)) = held {
+            draw_hand(wr, d, n, th, cu, wp, skin);
+        } else if gun {
+            obox(hand, r * 0.035, fu * 0.04, ff * 0.04, skin, lit);
+        } else {
+            // tangan kosong: jari setengah menekuk mengikuti ayunan lengan
+            let dd = (hand - elbow).normalize_or_zero();
+            draw_hand(hand, dd, r * -sg, fu, 0.35, 0.3, skin);
+        }
+    }
+    for (kd, p) in &shown {
+        let held_item = Item::new(*kd, vec2(p.x, p.z), 0, p.y, yaw);
+        draw_item_ex(&held_item, fog, true);
     }
 
     // kepala
@@ -2236,6 +2524,23 @@ struct Touchy {
     look_id: Option<u64>,
     look_last: Vec2,
     known: Vec<u64>, // jari yang sudah terlihat (agar tap super cepat tidak hilang)
+    /// tombol tangan tuan rumah: apakah sedang ditahan, dan kapan mulai ditahan (untuk membedakan ketuk dan tahan)
+    hand_prev: bool,
+    hand_at: f64,
+}
+
+/// Ketukan singkat (< 0.3 detik) pada tombol tangan tuan rumah = buka/tutup pintu; menahan = meraba.
+fn hand_tap(ts: &mut Touchy, held: bool) -> bool {
+    let now = macroquad::miniquad::date::now();
+    let mut tap = false;
+    if held && !ts.hand_prev {
+        ts.hand_at = now;
+    }
+    if !held && ts.hand_prev && now - ts.hand_at < 0.3 {
+        tap = true;
+    }
+    ts.hand_prev = held;
+    tap
 }
 
 fn buttons(role: Role) -> Vec<(Rect, &'static str, u8)> {
@@ -2249,16 +2554,15 @@ fn buttons_for(role: Role, w: f32, h: f32) -> Vec<(Rect, &'static str, u8)> {
         Role::Host => {
             v.push((Rect::new(w - s * 1.8, h - s * 1.9, s * 1.5, s * 1.5), "TEMBAK", 0));
             v.push((Rect::new(w - s * 3.0, h - s * 1.3, s, s), "RELOAD", 1));
-            v.push((Rect::new(w - s * 4.1, h - s * 1.3, s, s), "PINTU", 5));
-            v.push((Rect::new(w - s * 3.0, h - s * 2.5, s, s), "RABA", 2));
+            // satu tombol tangan: tahan = meraba, ketuk = buka/tutup pintu di depan
+            v.push((Rect::new(w - s * 3.0, h - s * 2.5, s, s), "TANGAN", 2));
         }
         Role::Thief => {
             v.push((Rect::new(w - s * 1.8, h - s * 1.9, s * 1.5, s * 1.5), "LARI", 3));
-            v.push((Rect::new(w - s * 3.0, h - s * 1.3, s, s), "BUKA", 2));
-            v.push((Rect::new(w - s * 4.1, h - s * 1.3, s, s), "PINTU", 5));
-            v.push((Rect::new(w - s * 3.0, h - s * 2.5, s, s), "AMBIL", 0));
-            v.push((Rect::new(w - s * 4.1, h - s * 2.5, s, s), "BUANG", 6));
-            v.push((Rect::new(w - s * 5.2, h - s * 1.3, s, s), "GANTI", 7));
+            // satu tombol tangan: ambil barang / buka-tutup pintu sesuai yang dibidik crosshair; tahan di pintu depan = buka gembok
+            v.push((Rect::new(w - s * 3.2, h - s * 1.5, s * 1.3, s * 1.3), "TANGAN", 0));
+            v.push((Rect::new(w - s * 4.4, h - s * 1.3, s, s), "BUANG", 6));
+            v.push((Rect::new(w - s * 4.4, h - s * 2.5, s, s), "GANTI", 7));
         }
     }
     v
@@ -2275,10 +2579,8 @@ fn draw_touch_ui(role: Role, ts: &Touchy) {
             0 if role == Role::Thief => ICON_HAND,
             0 => ICON_FIRE,
             1 => ICON_RELOAD,
-            2 if role == Role::Thief => ICON_KEY,
             2 => ICON_HAND,
             3 => ICON_RUN,
-            5 => ICON_DOOR,
             6 => ICON_MINUS,
             7 => ICON_RELOAD,
             _ => ICON_MENU,
@@ -2295,7 +2597,7 @@ fn draw_touch_ui(role: Role, ts: &Touchy) {
     }
 }
 
-fn read_pc(last: &mut Vec2) -> Input {
+fn read_pc(role: Role, last: &mut Vec2, ts: &mut Touchy) -> Input {
     let mp = Vec2::from(mouse_position());
     let md = mp - *last;
     *last = mp;
@@ -2325,18 +2627,32 @@ fn read_pc(last: &mut Vec2) -> Input {
     if is_key_down(KeyCode::A) {
         mv.x -= 1.0;
     }
-    Input {
+    let hand_down = is_key_down(KeyCode::E) || is_mouse_button_down(MouseButton::Right);
+    let mut inp = Input {
         mv,
         look,
         run: is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift),
         fire: is_mouse_button_pressed(MouseButton::Left) || is_key_pressed(KeyCode::Space),
         reload: is_key_pressed(KeyCode::R),
-        feel: is_key_down(KeyCode::E) || is_mouse_button_down(MouseButton::Right),
+        feel: hand_down,
         back: is_key_pressed(KeyCode::Escape),
         interact: is_key_pressed(KeyCode::F),
         drop: is_key_pressed(KeyCode::G),
         swap: is_key_pressed(KeyCode::Q),
+    };
+    match role {
+        // pencuri: klik / Spasi / E / F = tombol tangan (barang atau pintu yang dibidik); tahan E di pintu depan = gembok
+        Role::Thief => {
+            inp.fire |= is_key_pressed(KeyCode::E) || is_mouse_button_pressed(MouseButton::Right);
+        }
+        // tuan rumah: tahan E = meraba, ketuk E = buka/tutup pintu di depan
+        Role::Host => {
+            if hand_tap(ts, hand_down) {
+                inp.interact = true;
+            }
+        }
     }
+    inp
 }
 
 fn read_touch(role: Role, ts: &mut Touchy) -> Input {
@@ -2373,8 +2689,9 @@ fn read_touch_from(role: Role, ts: &mut Touchy, list: &[Touch], w: f32, h: f32) 
                 match b.2 {
                     0 => inp.fire = true,
                     1 => inp.reload = true,
+                    // tombol tangan tuan rumah ditekan lalu langsung dilepas dalam satu frame = ketukan
+                    2 if ended && role == Role::Host => inp.interact = true,
                     4 => inp.back = true,
-                    5 => inp.interact = true,
                     6 => inp.drop = true,
                     7 => inp.swap = true,
                     _ => {}
@@ -2407,6 +2724,8 @@ fn read_touch_from(role: Role, ts: &mut Touchy, list: &[Touch], w: f32, h: f32) 
             if let Some(b) = btns.iter().find(|b| b.0.contains(p)) {
                 match b.2 {
                     2 => inp.feel = true,
+                    // pencuri menahan tombol tangan di pintu depan = membuka gembok
+                    0 if role == Role::Thief => inp.feel = true,
                     3 => inp.run = true,
                     _ => {}
                 }
@@ -2418,6 +2737,9 @@ fn read_touch_from(role: Role, ts: &mut Touchy, list: &[Touch], w: f32, h: f32) 
         if d.length() > 0.15 {
             inp.mv = vec2(d.x, -d.y);
         }
+    }
+    if role == Role::Host && hand_tap(ts, inp.feel) {
+        inp.interact = true;
     }
     inp
 }
@@ -2463,91 +2785,85 @@ impl Lcg {
 }
 const RATE: u32 = 22050;
 
-fn make_wav(s: &[f32]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(s.len() * 2);
-    for v in s {
-        let i = (v.clamp(-1.0, 1.0) * 30000.0) as i16;
-        data.extend_from_slice(&i.to_le_bytes());
+/// Satu jenis suara dengan beberapa variasi (agar tidak terdengar berulang). Tiap variasi dibuat dalam
+/// versi stereo per arah (kiri, kiri-tengah, tengah, kanan-tengah, kanan) dan versi teredam (kiri, tengah, kanan).
+struct Voice {
+    clips: Vec<Vec<Sound>>,
+}
+impl Voice {
+    async fn build(variants: Vec<Vec<f32>>) -> Voice {
+        let mut clips = Vec::new();
+        for v in variants {
+            let mut set = Vec::new();
+            for pan in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                if let Ok(c) = load_sound_from_bytes(&audio::stereo_wav(&v, pan)).await {
+                    set.push(c);
+                }
+            }
+            let m = audio::muffle(&v);
+            for pan in [-1.0f32, 0.0, 1.0] {
+                if let Ok(c) = load_sound_from_bytes(&audio::stereo_wav(&m, pan)).await {
+                    set.push(c);
+                }
+            }
+            if set.len() == 8 {
+                clips.push(set);
+            }
+        }
+        Voice { clips }
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&RATE.to_le_bytes());
-    out.extend_from_slice(&(RATE * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend(data);
-    out
+    fn play(&self, cue: &Cue) {
+        if self.clips.is_empty() {
+            return;
+        }
+        let set = &self.clips[rand::gen_range(0usize, self.clips.len())];
+        let idx = if cue.muf {
+            5 + if cue.pan < -0.25 { 0 } else if cue.pan > 0.25 { 2 } else { 1 }
+        } else {
+            ((cue.pan * 2.0).round() as i32 + 2).clamp(0, 4) as usize
+        };
+        play_sound(&set[idx], PlaySoundParams { looped: false, volume: cue.vol });
+    }
 }
 
 struct Sounds {
-    shot: Option<Sound>,
-    reload: Option<Sound>,
-    pickup: Option<Sound>,
-    steps: Vec<Sound>,
-    crash: Option<Sound>,
-    shatter: Option<Sound>,
-    frame: Option<Sound>,
-    lock: Option<Sound>,
-    touch: Option<Sound>,
-    door_open: Option<Sound>,
-    door_shut: Option<Sound>,
+    voices: Vec<Voice>,
     ambience: Option<Sound>,
     amb_on: std::cell::Cell<bool>,
 }
 impl Sounds {
     async fn load() -> Sounds {
-        let mut steps = Vec::new();
-        for k in 0..3 {
-            if let Ok(s) = load_sound_from_bytes(&audio::step(k)).await {
-                steps.push(s);
-            }
-        }
+        // urutan harus sama dengan urutan `Sfx`
+        let one = |v: Vec<f32>| vec![v];
+        let voices = vec![
+            Voice::build(one(audio::shot())).await,
+            Voice::build(one(audio::reload())).await,
+            Voice::build(one(audio::grab())).await,
+            Voice::build((0..5).map(audio::step).collect()).await,
+            Voice::build(one(audio::crash())).await,
+            Voice::build(one(audio::shatter())).await,
+            Voice::build(one(audio::frame())).await,
+            Voice::build(one(audio::lock())).await,
+            Voice::build(one(audio::touch())).await,
+            Voice::build((0..2).map(audio::door_open).collect()).await,
+            Voice::build((0..2).map(audio::door_shut).collect()).await,
+            Voice::build((0..5).map(audio::step_tile).collect()).await,
+            Voice::build((0..2).map(audio::key_jingle).collect()).await,
+            Voice::build(one(audio::unlatch())).await,
+            Voice::build((0..3).map(audio::hit_metal).collect()).await,
+            Voice::build((0..3).map(audio::hit_hard).collect()).await,
+            Voice::build((0..3).map(audio::hit_soft).collect()).await,
+            Voice::build((0..3).map(audio::hit_ceramic).collect()).await,
+        ];
         Sounds {
-            shot: load_sound_from_bytes(&audio::shot()).await.ok(),
-            reload: load_sound_from_bytes(&audio::reload()).await.ok(),
-            pickup: load_sound_from_bytes(&audio::pickup()).await.ok(),
-            steps,
-            crash: load_sound_from_bytes(&audio::crash()).await.ok(),
-            shatter: load_sound_from_bytes(&audio::shatter()).await.ok(),
-            frame: load_sound_from_bytes(&audio::frame()).await.ok(),
-            lock: load_sound_from_bytes(&audio::lock()).await.ok(),
-            touch: load_sound_from_bytes(&audio::touch()).await.ok(),
-            door_open: load_sound_from_bytes(&audio::door_open()).await.ok(),
-            door_shut: load_sound_from_bytes(&audio::door_shut()).await.ok(),
-            ambience: load_sound_from_bytes(&audio::ambience()).await.ok(),
+            voices,
+            ambience: load_sound_from_bytes(&audio::mono_wav(&audio::ambience())).await.ok(),
             amb_on: std::cell::Cell::new(false),
         }
     }
-    fn play(&self, s: Sfx, vol: f32) {
-        let snd = match s {
-            Sfx::Shot => &self.shot,
-            Sfx::Reload => &self.reload,
-            Sfx::Pickup => &self.pickup,
-            Sfx::Step => {
-                if self.steps.is_empty() {
-                    return;
-                }
-                let k = rand::gen_range(0usize, self.steps.len());
-                play_sound(&self.steps[k], PlaySoundParams { looped: false, volume: vol });
-                return;
-            }
-            Sfx::Crash => &self.crash,
-            Sfx::Shatter => &self.shatter,
-            Sfx::Frame => &self.frame,
-            Sfx::Lock => &self.lock,
-            Sfx::Touch => &self.touch,
-            Sfx::DoorOpen => &self.door_open,
-            Sfx::DoorShut => &self.door_shut,
-        };
-        if let Some(x) = snd {
-            play_sound(x, PlaySoundParams { looped: false, volume: vol });
+    fn play(&self, cue: Cue) {
+        if let Some(v) = self.voices.get(cue.s as usize) {
+            v.play(&cue);
         }
     }
     /// Suasana rumah berputar pelan selama bermain.
@@ -2776,13 +3092,13 @@ async fn main() {
             let info: [&str; 3] = if mobile {
                 [
                     "Kiri: joystick. Kanan: geser untuk melihat.",
-                    "Pencuri: ikon orang = lari (berisik). Ikon kunci (tahan) di pintu = buka gembok.",
-                    "Tuan rumah: bidik = tembak, panah = reload, tangan = raba. Ikon pintu = buka/tutup pintu.",
+                    "Pencuri: bidik dengan titik tengah, ikon tangan = ambil barang / buka pintu (tahan di pintu depan = gembok).",
+                    "Tuan rumah: bidik = tembak, panah = reload, tangan: tahan = raba, ketuk = buka/tutup pintu.",
                 ]
             } else {
                 [
-                    "WASD gerak, mouse/panah lihat, Shift lari, F buka/tutup pintu, Esc menu.",
-                    "Pencuri: lari = berisik; tahan E di pintu utama = buka gembok. Tuan rumah: klik tembak, R reload, E raba.",
+                    "WASD gerak, mouse/panah lihat, Shift lari, Esc menu. Pencuri: klik / E / F = ambil barang atau buka pintu yang dibidik.",
+                    "Tahan E di pintu utama = buka gembok. Tuan rumah: klik tembak, R reload, tahan E raba, ketuk E / F pintu.",
                     "Menu: panah kiri/kanan peran, atas/bawah jumlah, Enter mulai.",
                 ]
             };
@@ -2832,10 +3148,10 @@ async fn main() {
         } else {
             let mut to_menu = false;
             if let Some(g) = game.as_mut() {
-                let inp = if mobile { read_touch(g.role, &mut ts) } else { read_pc(&mut last_mouse) };
+                let inp = if mobile { read_touch(g.role, &mut ts) } else { read_pc(g.role, &mut last_mouse, &mut ts) };
                 g.update(dt, &inp);
-                for (s, v) in g.sfx.drain(..) {
-                    sounds.play(s, v);
+                for c in g.sfx.drain(..) {
+                    sounds.play(c);
                 }
                 g.render(mobile, &ts);
                 if inp.back {
@@ -2857,6 +3173,12 @@ async fn main() {
             }
         }
         sounds.set_ambient(game.is_some() || lan.is_some());
+        // layout permainan hanya untuk landscape: bila perangkat sempat portrait, minta diputar
+        if mobile && screen_height() > screen_width() {
+            let (w, h) = (screen_width(), screen_height());
+            draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, 0.92));
+            text_c("Putar perangkat ke landscape", w / 2.0, h / 2.0, w * 0.06, WHITE);
+        }
         next_frame().await;
     }
 }
