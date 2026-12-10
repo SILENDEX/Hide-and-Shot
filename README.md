@@ -7,7 +7,7 @@ Pencuri (1-10) masuk ke rumah 2 lantai, lalu pintu utama langsung digembok (5 ge
 Tuan rumah (1) buta, tapi bisa meraba dinding, punya pendengaran tajam, dan
 shotgun 2 peluru (reload 3 detik).
 
-- **Pencuri**: cari **5 kunci** + harta. Di pintu utama, tahan E / tombol kunci untuk membuka gembok
+- **Pencuri**: cari **5 kunci** (tersembunyi di laci, meja kerja, rak) + harta. Hanya **dua tangan = dua barang**; kunci ikut dihitung dan harus dibawa sendiri ke pintu depan. Di pintu utama, tahan E / tombol kunci untuk membuka gembok
   **satu per satu** (tiap gembok 1 kunci + 3 detik, dan berbunyi logam yang terdengar tuan rumah). Setelah 5 gembok terbuka, kabur lewat pintu utama
   (pintu oranye di sisi timur lantai 1). Berlari = berisik. Barang yang tersenggol
   saat berlari akan terlempar, jatuh dan berbunyi.
@@ -19,7 +19,7 @@ shotgun 2 peluru (reload 3 detik).
 
 ## Kontrol
 PC: WASD gerak, mouse atau panah = lihat, Shift = lari, klik kiri/Spasi = tembak,
-R = reload, E / klik kanan = raba, Esc = menu.
+R = reload, E / klik kanan = raba, F = pintu, G = buang barang, Q = ganti tangan, Esc = menu.
 Android: joystick kiri, geser kanan untuk melihat, tombol di kanan bawah.
 
 ## Mode
@@ -76,3 +76,13 @@ Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan
 - **Tuan rumah**: tubuh lebih gemuk (perut bulat, anggota badan tebal, pipi), tampil lebih muda, kumis hitam.
 - **Indra tuan rumah**: merasakan pencuri yang menempel (<1,1 m) dan yang tepat di depan (<3,3 m, kerucut sekitar 35 derajat) sebagai bayangan oranye, serta langkah kaki orang berjalan di dekatnya (<4,5 m) sebagai bayangan merah berdenyut. Bot tuan rumah ikut mengejar langkah dan membidik orang di depannya.
 - **Tabrakan karakter**: tuan rumah dan pencuri tidak bisa saling menembus (didorong menjauh, tetap menghormati dinding).
+
+## Pembaruan: denah rumah sungguhan, jendela malam, titik raba, dua tangan
+- **Denah baru** (22x14 petak, 2 lantai): lantai 1 = dapur, ruang makan, ruang tamu, ruang kerja (atas), lorong tengah, ruang tangga, kamar mandi, ruang keluarga, ruang depan (bawah, pintu utama di timur). Lantai 2 = kamar utama + kamar mandi dalam, kamar anak, kamar tamu, ruang santai di atas tangga, ruang kerja kecil, kamar tidur ketiga, ruang baca. Tiap ruangan dibatasi dinding dengan pintu ke lorong; ada lengkung terbuka antar ruangan (mis. dapur-ruang makan-ruang tamu).
+- **Perabot sesuai fungsi ruangan**: dapur (meja dapur, bak cuci, kompor, kulkas), ruang makan (meja + kursi, bufet), ruang tamu/keluarga (TV, sofa, meja kopi, rak), kamar mandi (bak, toilet, wastafel + cermin), kamar tidur (ranjang, meja samping, lemari), ruang kerja (meja tulis + kursi, rak buku), lorong (lemari konsol, tanaman), karpet per ruangan dan karpet panjang di lorong.
+- **Tampilan rumah**: palet kalem (krem, abu kehijauan, cokelat kayu), bukan warna-warni. Tiap ruangan punya bahan sendiri: parket kayu, keramik (dapur, kamar mandi, ruang depan), panel kayu / keramik di bawah dinding, plint, tirai. Dinding tetap setebal 1 petak (2 m) karena sistem tabrakan berbasis petak.
+- **Jendela** di dinding luar kedua lantai menampilkan malam di luar: langit, bulan, bintang berkelip, pohon, pagar, lampu jalan, dan cahaya bulan samar masuk ke dalam. (Hanya terlihat oleh pencuri; tuan rumah buta.)
+- **Lampu seperti rumah asli**: satu lampu per ruangan (gantung di ruang makan/tamu/kamar, plafon datar di lorong, dapur, kamar mandi), lorong tiap ~6 m. Semua tetap bisa ditembak pecah.
+- **Raba tuan rumah**: yang tersentuh tangan menjadi **titik kecil permanen** (satu sapuan = tiga baris titik, tiap kotak 12 cm hanya satu titik), sehingga letak dinding dan perabot bisa diingat. Dinding biru, perabot oranye, meja hijau, barang kuning.
+- **Inventori dua tangan**: pencuri hanya membawa 2 barang sekaligus (kunci juga). Vas, emas, dan karung memakai **kedua tangan**: tidak bisa lari, tidak bisa ganti slot (Q) atau mengambil barang lain sebelum dibuang (G). Makin berat bawaan makin lambat. Barang dibuang menjadi benda berfisika (diletakkan pelan, vas tidak pecah; bila pencuri tertembak semua bawaan jatuh dari tinggi tangan dan barang rapuh bisa pecah). Kunci tidak lagi bercahaya penanda, diambil manual, dan terpakai habis saat membuka gembok (harus dibawa ke pintu, maksimal dua kunci per perjalanan). Gemerincing kunci terdengar tuan rumah. Harta dihitung dari yang sedang dibawa.
+- Layar sentuh: tombol BUANG dan GANTI ditambahkan untuk pencuri.

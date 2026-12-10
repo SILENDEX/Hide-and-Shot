@@ -11,7 +11,6 @@ const LAMP_I: f32 = 1.0;
 const AMBIENT: f32 = 0.07; // cahaya samar dari luar
 pub const HOST_EYE: f32 = 1.8; // tinggi mata tuan rumah (badannya besar)
 pub const REACH: f32 = 1.25; // jangkauan tangan saat meraba
-pub const TOUCH_LIFE: f32 = 7.0; // lama bekas rabaan terasa
 /// Titik di sisi dalam pintu utama (petak 21,12).
 pub const DOOR_X: f32 = 21.0 * TILE;
 pub const DOOR_Y: f32 = 12.5 * TILE;
@@ -35,6 +34,21 @@ pub enum FKind {
     Shelf,
     Bed,
     Sofa,
+    Counter,
+    Fridge,
+    Toilet,
+    Vanity,
+    Bath,
+    Desk,
+    Nightstand,
+    Chair,
+    Cabinet,
+    Plant,
+}
+
+/// Karakter petak untuk semua perabot (petak dengan perabot tidak dilalui bot dan menahan barang).
+pub fn is_furn_char(c: u8) -> bool {
+    matches!(c, b'W' | b'K' | b'B' | b'S' | b'C' | b'R' | b'L' | b'V' | b'H' | b'E' | b'N' | b'A' | b'Y' | b'G')
 }
 
 impl FKind {
@@ -45,6 +59,16 @@ impl FKind {
             FKind::Shelf => (1.7, 0.4, 1.95),
             FKind::Bed => (1.5, 1.9, 0.55),
             FKind::Sofa => (1.9, 0.9, 0.85),
+            FKind::Counter => (1.8, 0.62, 0.9),
+            FKind::Fridge => (0.85, 0.75, 1.85),
+            FKind::Toilet => (0.5, 0.75, 0.78),
+            FKind::Vanity => (1.2, 0.55, 0.85),
+            FKind::Bath => (1.7, 0.8, 0.55),
+            FKind::Desk => (1.4, 0.7, 0.76),
+            FKind::Nightstand => (0.5, 0.42, 0.55),
+            FKind::Chair => (0.46, 0.46, 0.9),
+            FKind::Cabinet => (1.4, 0.45, 0.85),
+            FKind::Plant => (0.5, 0.5, 1.0),
         }
     }
     pub fn tile_char(self) -> u8 {
@@ -53,20 +77,46 @@ impl FKind {
             FKind::Shelf => b'K',
             FKind::Bed => b'B',
             FKind::Sofa => b'S',
+            FKind::Counter => b'C',
+            FKind::Fridge => b'R',
+            FKind::Toilet => b'L',
+            FKind::Vanity => b'V',
+            FKind::Bath => b'H',
+            FKind::Desk => b'E',
+            FKind::Nightstand => b'N',
+            FKind::Chair => b'A',
+            FKind::Cabinet => b'Y',
+            FKind::Plant => b'G',
         }
     }
-    /// Tinggi permukaan tempat barang bisa diletakkan (kasur, dudukan sofa, papan rak); lemari tidak ada.
+    /// Tinggi permukaan tempat barang bisa diletakkan (kasur, dudukan sofa, papan rak, meja dapur); lemari tidak ada.
     pub fn surface(self) -> Option<f32> {
         match self {
-            FKind::Wardrobe => None,
             FKind::Shelf => Some(1.27),
-            FKind::Bed => Some(0.54),
-            FKind::Sofa => Some(0.54),
+            FKind::Bed | FKind::Sofa => Some(0.54),
+            FKind::Counter => Some(0.9),
+            FKind::Vanity | FKind::Cabinet => Some(0.85),
+            FKind::Desk => Some(0.76),
+            FKind::Nightstand => Some(0.55),
+            _ => None,
         }
+    }
+    /// Posisi barang di permukaan, sepanjang dinding (meter dari tengah perabot).
+    pub fn slots(self) -> &'static [f32] {
+        match self {
+            FKind::Shelf => &[-0.55, 0.0, 0.55],
+            FKind::Bed | FKind::Sofa | FKind::Counter | FKind::Desk | FKind::Cabinet => &[-0.4, 0.4],
+            FKind::Nightstand | FKind::Vanity => &[0.0],
+            _ => &[],
+        }
+    }
+    /// Tempat persembunyian kunci: laci, meja kerja, rak, lemari kecil (bukan meja terbuka / kasur / sofa).
+    pub fn hides_key(self) -> bool {
+        matches!(self, FKind::Shelf | FKind::Desk | FKind::Cabinet | FKind::Nightstand | FKind::Vanity)
     }
     /// Perabot tinggi menghalangi pandangan dan peluru.
     pub fn tall(self) -> bool {
-        matches!(self, FKind::Wardrobe | FKind::Shelf)
+        matches!(self, FKind::Wardrobe | FKind::Shelf | FKind::Fridge)
     }
 }
 
@@ -79,13 +129,19 @@ pub struct Furn {
     /// arah ke dinding tempat perabot bersandar
     pub back: (i32, i32),
     pub style: u8,
+    /// geser menjauhi dinding (meter), dipakai kursi dan tanaman
+    pub shift: f32,
+    /// geser sepanjang dinding (meter), dipakai meja samping tempat tidur
+    pub side: f32,
 }
 
 impl Furn {
     pub fn center(&self) -> Vec2 {
         let (_, d, _) = self.kind.dims();
         let c = tile_center(self.tx, self.ty);
-        c + vec2(self.back.0 as f32, self.back.1 as f32) * (TILE / 2.0 - d / 2.0)
+        let b = vec2(self.back.0 as f32, self.back.1 as f32);
+        let along = vec2(b.y.abs(), b.x.abs());
+        c + b * (TILE / 2.0 - d / 2.0 - self.shift) + along * self.side
     }
     /// Setengah ukuran persegi di peta (x, y).
     pub fn half(&self) -> Vec2 {
@@ -106,98 +162,407 @@ impl Furn {
         let (_, d, _) = self.kind.dims();
         self.center() - vec2(self.back.0 as f32, self.back.1 as f32) * (d / 2.0 + 0.1)
     }
+    /// TV di atas lemari rendah (gaya >= 10): tidak dipakai sebagai tempat barang.
+    pub fn has_tv(&self) -> bool {
+        self.style >= 10
+    }
+    fn st(mut self, s: u8) -> Furn {
+        self.style = s;
+        self
+    }
+    fn sh(mut self, v: f32) -> Furn {
+        self.shift = v;
+        self
+    }
+    fn sd(mut self, v: f32) -> Furn {
+        self.side = v;
+        self
+    }
 }
 
-/// Letak semua perabot. Semuanya bersandar di dinding, jauh dari pintu dan jalan utama.
+fn mk(floor: usize, tx: i32, ty: i32, kind: FKind, back: (i32, i32)) -> Furn {
+    Furn { kind, floor, tx, ty, back, style: ((tx + ty * 2 + floor as i32) % 3) as u8, shift: 0.0, side: 0.0 }
+}
+
+/// Letak semua perabot, dikelompokkan per ruangan sesuai fungsinya.
+/// Semuanya bersandar di dinding (kecuali kursi, sofa tengah ruangan), jauh dari pintu dan jalan utama.
 pub fn furniture() -> Vec<Furn> {
     use FKind::*;
     let n = (0, -1);
     let s = (0, 1);
     let w = (-1, 0);
     let e = (1, 0);
-    let raw: Vec<(usize, i32, i32, FKind, (i32, i32))> = vec![
-        // ---- lantai 1: ruang tamu, ruang makan, ruang kerja, gudang, ruang tangga, lorong depan
-        (0, 3, 1, Sofa, n),
-        (0, 1, 2, Sofa, w),
-        (0, 6, 1, Shelf, n),
-        (0, 7, 1, Shelf, n),
-        (0, 9, 2, Shelf, e),
-        (0, 11, 1, Wardrobe, n),
-        (0, 12, 1, Wardrobe, n),
-        (0, 18, 1, Shelf, n),
-        (0, 20, 2, Shelf, e),
-        (0, 1, 6, Shelf, n),
-        (0, 2, 6, Shelf, n),
-        (0, 6, 6, Shelf, n),
-        (0, 7, 6, Shelf, n),
-        (0, 11, 6, Wardrobe, n),
-        (0, 12, 6, Wardrobe, n),
-        (0, 18, 6, Sofa, n),
-        (0, 20, 6, Shelf, e),
-        (0, 14, 7, Wardrobe, w),
-        (0, 1, 10, Shelf, n),
-        (0, 2, 10, Shelf, n),
-        (0, 8, 10, Wardrobe, n),
-        (0, 9, 10, Wardrobe, n),
-        (0, 9, 12, Sofa, e),
-        (0, 11, 10, Wardrobe, n),
-        (0, 13, 10, Wardrobe, n),
-        (0, 11, 12, Shelf, s),
-        (0, 15, 10, Shelf, n),
-        (0, 16, 10, Shelf, n),
-        (0, 15, 11, Sofa, w),
-        (0, 18, 10, Shelf, n),
-        // ---- lantai 2: kamar tidur
-        (1, 2, 1, Bed, n),
-        (1, 5, 2, Wardrobe, e),
-        (1, 5, 1, Wardrobe, n),
-        (1, 11, 1, Bed, n),
-        (1, 8, 1, Wardrobe, n),
-        (1, 7, 3, Wardrobe, w),
-        (1, 13, 2, Shelf, e),
-        (1, 19, 1, Bed, n),
-        (1, 15, 1, Wardrobe, n),
-        (1, 20, 3, Sofa, e),
-        (1, 1, 6, Bed, n),
-        (1, 2, 6, Shelf, n),
-        (1, 6, 6, Wardrobe, n),
-        (1, 7, 6, Wardrobe, n),
-        (1, 8, 6, Shelf, n),
-        (1, 11, 6, Bed, n),
-        (1, 12, 6, Wardrobe, n),
-        (1, 19, 6, Bed, n),
-        (1, 17, 6, Wardrobe, n),
-        (1, 18, 6, Wardrobe, n),
-        (1, 14, 7, Shelf, w),
-        (1, 1, 10, Wardrobe, n),
-        (1, 2, 10, Shelf, n),
-        (1, 8, 10, Bed, n),
-        (1, 9, 10, Wardrobe, n),
-        (1, 9, 12, Shelf, e),
-        (1, 11, 10, Wardrobe, n),
-        (1, 13, 10, Wardrobe, n),
-        (1, 12, 12, Sofa, s),
-        (1, 19, 12, Bed, s),
-        (1, 15, 10, Wardrobe, n),
-        (1, 16, 10, Wardrobe, n),
-        (1, 20, 10, Wardrobe, n),
-        (1, 15, 12, Shelf, s),
-    ];
-    raw.into_iter()
-        .map(|(floor, tx, ty, kind, back)| Furn {
-            kind,
-            floor,
-            tx,
-            ty,
-            back,
-            style: ((tx + ty * 2 + floor as i32) % 3) as u8,
-        })
-        .collect()
+    let mut v: Vec<Furn> = Vec::new();
+    // ================= LANTAI 1 =================
+    // dapur: meja dapur berjajar di dinding, bak cuci di bawah jendela, kompor, kulkas
+    v.push(mk(0, 1, 1, Fridge, n));
+    v.push(mk(0, 2, 1, Counter, n).st(2));
+    v.push(mk(0, 3, 1, Counter, n).st(1));
+    v.push(mk(0, 4, 1, Counter, n).st(0));
+    v.push(mk(0, 1, 2, Counter, w).st(0));
+    v.push(mk(0, 1, 3, Counter, w).st(0));
+    // ruang makan: meja (petak T di 8,2) dikelilingi empat kursi, bufet dan lemari pajang
+    v.push(mk(0, 7, 2, Chair, w).sh(1.3));
+    v.push(mk(0, 9, 2, Chair, e).sh(1.3));
+    v.push(mk(0, 8, 1, Chair, n).sh(1.3));
+    v.push(mk(0, 6, 1, Cabinet, n));
+    v.push(mk(0, 10, 1, Plant, n));
+    v.push(mk(0, 10, 2, Shelf, e));
+    v.push(mk(0, 6, 4, Plant, w));
+    v.push(mk(0, 10, 4, Plant, e));
+    // ruang tamu: TV, meja kopi (petak T di 14,2), sofa menghadap TV, rak buku
+    v.push(mk(0, 14, 1, Cabinet, n).st(10));
+    v.push(mk(0, 14, 3, Sofa, s));
+    v.push(mk(0, 12, 2, Sofa, w));
+    v.push(mk(0, 16, 1, Shelf, n));
+    v.push(mk(0, 16, 2, Shelf, e));
+    v.push(mk(0, 12, 1, Plant, n));
+    v.push(mk(0, 12, 4, Plant, w));
+    v.push(mk(0, 16, 4, Plant, e));
+    // ruang kerja: meja tulis + kursi, rak buku, sofa baca di bawah jendela
+    v.push(mk(0, 19, 1, Desk, n));
+    v.push(mk(0, 19, 1, Chair, s).sh(0.65));
+    v.push(mk(0, 18, 1, Plant, n));
+    v.push(mk(0, 20, 1, Plant, n));
+    v.push(mk(0, 18, 2, Shelf, w));
+    v.push(mk(0, 20, 2, Shelf, e));
+    v.push(mk(0, 20, 3, Sofa, e));
+    // lorong tengah (2 petak lebar): perabot utara dan selatan dipisah >= 2 kolom agar lorong tidak tersumbat
+    v.push(mk(0, 1, 6, Cabinet, n));
+    v.push(mk(0, 5, 6, Cabinet, n));
+    v.push(mk(0, 11, 6, Cabinet, n));
+    v.push(mk(0, 12, 6, Plant, n));
+    v.push(mk(0, 16, 6, Cabinet, n));
+    v.push(mk(0, 20, 6, Plant, n));
+    v.push(mk(0, 3, 7, Cabinet, s));
+    v.push(mk(0, 18, 7, Plant, s));
+    // ruang tangga: rak, konsol, bangku
+    v.push(mk(0, 1, 9, Shelf, n));
+    v.push(mk(0, 3, 9, Cabinet, n));
+    v.push(mk(0, 6, 9, Plant, n));
+    v.push(mk(0, 1, 10, Cabinet, w));
+    v.push(mk(0, 6, 11, Sofa, e));
+    v.push(mk(0, 6, 12, Plant, s));
+    // kamar mandi: lemari handuk, bak mandi, toilet, wastafel
+    v.push(mk(0, 8, 9, Shelf, n));
+    v.push(mk(0, 10, 10, Bath, e));
+    v.push(mk(0, 8, 12, Toilet, w));
+    v.push(mk(0, 9, 12, Vanity, s));
+    // ruang keluarga: TV di dinding selatan, sofa menghadap TV, meja kopi (petak T di 14,11)
+    v.push(mk(0, 14, 12, Cabinet, s).st(10));
+    v.push(mk(0, 14, 10, Sofa, n));
+    v.push(mk(0, 12, 9, Shelf, n));
+    v.push(mk(0, 12, 10, Shelf, w));
+    v.push(mk(0, 12, 11, Sofa, w));
+    v.push(mk(0, 12, 12, Plant, w));
+    v.push(mk(0, 15, 12, Shelf, e));
+    // ruang depan: rak sepatu, lemari mantel, tanaman (petak dekat pintu utama dibiarkan kosong)
+    v.push(mk(0, 17, 9, Cabinet, n));
+    v.push(mk(0, 18, 9, Plant, n));
+    v.push(mk(0, 20, 9, Plant, n));
+    v.push(mk(0, 17, 10, Wardrobe, w));
+    // ================= LANTAI 2 =================
+    // kamar utama: ranjang besar + dua meja samping, lemari pakaian, meja rias
+    v.push(mk(1, 3, 1, Bed, n));
+    v.push(mk(1, 2, 1, Nightstand, n).sd(0.75));
+    v.push(mk(1, 4, 1, Nightstand, n).sd(-0.75));
+    v.push(mk(1, 6, 1, Wardrobe, n));
+    v.push(mk(1, 6, 2, Wardrobe, e));
+    v.push(mk(1, 1, 2, Cabinet, w));
+    v.push(mk(1, 1, 3, Cabinet, w));
+    v.push(mk(1, 1, 4, Plant, w));
+    v.push(mk(1, 5, 4, Plant, s));
+    // kamar mandi dalam
+    v.push(mk(1, 10, 2, Bath, e));
+    v.push(mk(1, 10, 4, Toilet, e));
+    v.push(mk(1, 9, 1, Vanity, n));
+    // kamar anak: dua ranjang, meja belajar + kursi, lemari, rak
+    v.push(mk(1, 13, 1, Bed, n));
+    v.push(mk(1, 15, 1, Bed, n));
+    v.push(mk(1, 16, 1, Wardrobe, n));
+    v.push(mk(1, 16, 2, Wardrobe, e));
+    v.push(mk(1, 12, 2, Desk, w));
+    v.push(mk(1, 12, 2, Chair, e).sh(0.65));
+    v.push(mk(1, 12, 3, Shelf, w));
+    v.push(mk(1, 12, 4, Plant, w));
+    // kamar tamu
+    v.push(mk(1, 19, 1, Bed, n));
+    v.push(mk(1, 18, 1, Nightstand, n).sd(0.75));
+    v.push(mk(1, 20, 1, Nightstand, n).sd(-0.75));
+    v.push(mk(1, 20, 4, Wardrobe, e));
+    v.push(mk(1, 18, 4, Plant, w));
+    // lorong atas
+    v.push(mk(1, 1, 6, Cabinet, n));
+    v.push(mk(1, 5, 6, Shelf, n));
+    v.push(mk(1, 11, 6, Cabinet, n));
+    v.push(mk(1, 12, 6, Plant, n));
+    v.push(mk(1, 16, 6, Cabinet, n));
+    v.push(mk(1, 20, 6, Plant, n));
+    v.push(mk(1, 3, 7, Plant, s));
+    v.push(mk(1, 18, 7, Cabinet, s));
+    // ruang santai di atas tangga (lubang tangga dipagari)
+    v.push(mk(1, 1, 9, Shelf, n));
+    v.push(mk(1, 2, 9, Shelf, n));
+    v.push(mk(1, 4, 9, Cabinet, n));
+    v.push(mk(1, 6, 10, Sofa, e));
+    v.push(mk(1, 6, 12, Plant, s));
+    // ruang kerja kecil
+    v.push(mk(1, 10, 10, Desk, e));
+    v.push(mk(1, 10, 10, Chair, w).sh(0.65));
+    v.push(mk(1, 8, 9, Shelf, n));
+    v.push(mk(1, 10, 9, Shelf, n));
+    v.push(mk(1, 8, 11, Shelf, w));
+    v.push(mk(1, 8, 12, Shelf, w));
+    v.push(mk(1, 10, 12, Plant, s));
+    // kamar tidur ketiga
+    v.push(mk(1, 14, 12, Bed, s));
+    v.push(mk(1, 13, 12, Nightstand, s).sd(0.75));
+    v.push(mk(1, 15, 12, Nightstand, s).sd(-0.75));
+    v.push(mk(1, 12, 9, Wardrobe, n));
+    v.push(mk(1, 15, 9, Wardrobe, n));
+    v.push(mk(1, 12, 10, Shelf, w));
+    v.push(mk(1, 12, 11, Cabinet, w));
+    v.push(mk(1, 15, 10, Plant, e));
+    // ruang baca
+    v.push(mk(1, 17, 9, Shelf, n));
+    v.push(mk(1, 18, 9, Shelf, n));
+    v.push(mk(1, 20, 9, Shelf, n));
+    v.push(mk(1, 20, 10, Sofa, e));
+    v.push(mk(1, 20, 12, Plant, s));
+    v.push(mk(1, 17, 12, Plant, s));
+    v
+}
+
+// ---------------------------------------------------------------- ruangan dan gaya
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RoomKind {
+    Hall,
+    Living,
+    Dining,
+    Kitchen,
+    Bath,
+    Study,
+    Bedroom,
+    Foyer,
+    Stairs,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoomRect {
+    pub floor: usize,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub kind: RoomKind,
+    /// variasi warna halus antar ruangan sejenis
+    pub tone: u8,
+}
+
+const fn rr(floor: usize, x0: i32, y0: i32, x1: i32, y1: i32, kind: RoomKind, tone: u8) -> RoomRect {
+    RoomRect { floor, x0, y0, x1, y1, kind, tone }
+}
+
+pub static ROOMS: [RoomRect; 18] = [
+    rr(0, 1, 1, 4, 4, RoomKind::Kitchen, 0),
+    rr(0, 6, 1, 10, 4, RoomKind::Dining, 0),
+    rr(0, 12, 1, 16, 4, RoomKind::Living, 0),
+    rr(0, 18, 1, 20, 4, RoomKind::Study, 0),
+    rr(0, 1, 6, 20, 7, RoomKind::Hall, 0),
+    rr(0, 1, 9, 6, 12, RoomKind::Stairs, 0),
+    rr(0, 8, 9, 10, 12, RoomKind::Bath, 0),
+    rr(0, 12, 9, 15, 12, RoomKind::Living, 1),
+    rr(0, 17, 9, 20, 12, RoomKind::Foyer, 0),
+    rr(1, 1, 1, 6, 4, RoomKind::Bedroom, 0),
+    rr(1, 8, 1, 10, 4, RoomKind::Bath, 0),
+    rr(1, 12, 1, 16, 4, RoomKind::Bedroom, 1),
+    rr(1, 18, 1, 20, 4, RoomKind::Bedroom, 2),
+    rr(1, 1, 6, 20, 7, RoomKind::Hall, 0),
+    rr(1, 1, 9, 6, 12, RoomKind::Stairs, 0),
+    rr(1, 8, 9, 10, 12, RoomKind::Study, 0),
+    rr(1, 12, 9, 15, 12, RoomKind::Bedroom, 2),
+    rr(1, 17, 9, 20, 12, RoomKind::Study, 1),
+];
+
+pub fn room_at(f: usize, x: i32, y: i32) -> Option<&'static RoomRect> {
+    ROOMS.iter().find(|r| r.floor == f && x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1)
+}
+
+/// Gaya visual satu ruangan: warna dinding, panel bawah (kayu / keramik), plint, dan lantai.
+#[derive(Clone, Copy)]
+pub struct RoomStyle {
+    pub wall: Color,
+    /// (warna, tinggi, keramik?)
+    pub wain: Option<(Color, f32, bool)>,
+    pub base: Color,
+    pub floor_a: Color,
+    pub floor_b: Color,
+    pub tiled: bool,
+}
+
+pub fn room_style(kind: RoomKind, tone: u8) -> RoomStyle {
+    let c = |r: f32, g: f32, b: f32| Color::new(r, g, b, 1.0);
+    match kind {
+        RoomKind::Hall => RoomStyle {
+            wall: c(0.74, 0.70, 0.64),
+            wain: Some((c(0.27, 0.19, 0.13), 1.0, false)),
+            base: c(0.18, 0.12, 0.08),
+            floor_a: c(0.52, 0.40, 0.30),
+            floor_b: c(0.46, 0.35, 0.26),
+            tiled: false,
+        },
+        RoomKind::Living => RoomStyle {
+            wall: if tone == 0 { c(0.77, 0.73, 0.67) } else { c(0.72, 0.70, 0.66) },
+            wain: None,
+            base: c(0.88, 0.85, 0.80),
+            floor_a: c(0.63, 0.52, 0.40),
+            floor_b: c(0.58, 0.47, 0.36),
+            tiled: false,
+        },
+        RoomKind::Dining => RoomStyle {
+            wall: c(0.60, 0.62, 0.57),
+            wain: Some((c(0.84, 0.81, 0.75), 1.0, false)),
+            base: c(0.84, 0.81, 0.75),
+            floor_a: c(0.45, 0.34, 0.25),
+            floor_b: c(0.40, 0.30, 0.22),
+            tiled: false,
+        },
+        RoomKind::Kitchen => RoomStyle {
+            wall: c(0.80, 0.80, 0.77),
+            wain: Some((c(0.90, 0.91, 0.90), 1.25, true)),
+            base: c(0.55, 0.55, 0.55),
+            floor_a: c(0.74, 0.74, 0.72),
+            floor_b: c(0.44, 0.45, 0.47),
+            tiled: true,
+        },
+        RoomKind::Bath => RoomStyle {
+            wall: c(0.74, 0.78, 0.78),
+            wain: Some((c(0.90, 0.93, 0.93), 1.6, true)),
+            base: c(0.80, 0.82, 0.82),
+            floor_a: c(0.58, 0.62, 0.64),
+            floor_b: c(0.50, 0.54, 0.56),
+            tiled: true,
+        },
+        RoomKind::Study => RoomStyle {
+            wall: if tone == 0 { c(0.45, 0.48, 0.47) } else { c(0.52, 0.50, 0.46) },
+            wain: Some((c(0.28, 0.20, 0.14), 1.0, false)),
+            base: c(0.15, 0.10, 0.07),
+            floor_a: c(0.36, 0.27, 0.20),
+            floor_b: c(0.32, 0.24, 0.18),
+            tiled: false,
+        },
+        RoomKind::Bedroom => RoomStyle {
+            wall: match tone {
+                0 => c(0.78, 0.74, 0.70),
+                1 => c(0.70, 0.72, 0.74),
+                _ => c(0.75, 0.72, 0.66),
+            },
+            wain: None,
+            base: c(0.90, 0.88, 0.84),
+            floor_a: c(0.66, 0.55, 0.44),
+            floor_b: c(0.61, 0.51, 0.40),
+            tiled: false,
+        },
+        RoomKind::Foyer => RoomStyle {
+            wall: c(0.72, 0.70, 0.66),
+            wain: Some((c(0.38, 0.38, 0.40), 1.1, true)),
+            base: c(0.20, 0.20, 0.20),
+            floor_a: c(0.36, 0.36, 0.38),
+            floor_b: c(0.30, 0.30, 0.32),
+            tiled: true,
+        },
+        RoomKind::Stairs => RoomStyle {
+            wall: c(0.76, 0.72, 0.66),
+            wain: Some((c(0.30, 0.21, 0.14), 1.0, false)),
+            base: c(0.16, 0.11, 0.08),
+            floor_a: c(0.50, 0.39, 0.30),
+            floor_b: c(0.45, 0.35, 0.27),
+            tiled: false,
+        },
+    }
+}
+
+/// Gaya di petak (f, x, y). Petak tanpa ruangan (pintu, lengkung) memakai gaya lorong.
+pub fn style_at(f: usize, x: i32, y: i32) -> RoomStyle {
+    match room_at(f, x, y) {
+        Some(r) => room_style(r.kind, r.tone),
+        None => room_style(RoomKind::Hall, 0),
+    }
+}
+
+/// Karpet: (lantai, petak x, petak y, setengah lebar x, setengah lebar y, warna). Semua warna kalem.
+pub static RUGS: [(usize, i32, i32, f32, f32, [f32; 3]); 12] = [
+    (0, 14, 2, 2.6, 2.2, [0.30, 0.30, 0.33]),
+    (0, 8, 2, 2.4, 2.0, [0.38, 0.28, 0.24]),
+    (0, 14, 11, 2.4, 1.8, [0.34, 0.30, 0.26]),
+    (0, 19, 2, 1.6, 1.4, [0.26, 0.30, 0.30]),
+    (0, 3, 10, 2.0, 1.2, [0.38, 0.32, 0.28]),
+    (0, 19, 11, 1.5, 0.9, [0.20, 0.20, 0.21]),
+    (1, 3, 2, 2.6, 2.0, [0.30, 0.33, 0.38]),
+    (1, 14, 3, 2.4, 1.6, [0.40, 0.36, 0.30]),
+    (1, 19, 2, 1.4, 1.2, [0.36, 0.32, 0.28]),
+    (1, 14, 11, 2.0, 1.6, [0.33, 0.35, 0.34]),
+    (1, 19, 11, 1.7, 1.4, [0.38, 0.30, 0.26]),
+    (1, 3, 10, 2.0, 1.2, [0.34, 0.32, 0.36]),
+];
+
+// ---------------------------------------------------------------- jendela
+
+/// Jendela di dinding luar (lantai, petak x, petak y). Petaknya tetap dinding (tidak bisa dilewati).
+pub const WINDOWS: [(usize, i32, i32); 30] = [
+    (0, 2, 0),
+    (0, 8, 0),
+    (0, 13, 0),
+    (0, 15, 0),
+    (0, 19, 0),
+    (0, 0, 2),
+    (0, 0, 7),
+    (0, 0, 10),
+    (0, 21, 3),
+    (0, 21, 6),
+    (0, 21, 10),
+    (0, 10, 13),
+    (0, 6, 13),
+    (0, 13, 13),
+    (0, 18, 13),
+    (1, 1, 0),
+    (1, 5, 0),
+    (1, 10, 0),
+    (1, 14, 0),
+    (1, 19, 0),
+    (1, 0, 2),
+    (1, 0, 7),
+    (1, 0, 10),
+    (1, 21, 3),
+    (1, 21, 6),
+    (1, 21, 10),
+    (1, 6, 13),
+    (1, 10, 13),
+    (1, 13, 13),
+    (1, 19, 13),
+];
+
+pub fn is_window(f: usize, x: i32, y: i32) -> bool {
+    WINDOWS.iter().any(|w| w.0 == f && w.1 == x && w.2 == y)
+}
+
+/// Arah ke dalam rumah dari petak dinding luar.
+pub fn window_inward(x: i32, y: i32) -> Vec2 {
+    if y == 0 {
+        vec2(0.0, 1.0)
+    } else if y == MH as i32 - 1 {
+        vec2(0.0, -1.0)
+    } else if x == 0 {
+        vec2(1.0, 0.0)
+    } else {
+        vec2(-1.0, 0.0)
+    }
 }
 
 impl World {
     pub fn furn_tile(&self, f: usize, x: i32, y: i32) -> bool {
-        matches!(self.at(f, x, y), b'W' | b'K' | b'B' | b'S')
+        is_furn_char(self.at(f, x, y))
     }
     /// Apakah kotak badan (setengah sisi r) di p menabrak perabot?
     pub fn furn_hit(&self, f: usize, p: Vec2, r: f32) -> bool {
@@ -223,7 +588,7 @@ impl World {
 // ---------------------------------------------------------------- pintu interior
 
 /// Petak celah dinding yang diberi daun pintu (di kedua lantai).
-pub const DOOR_TILES: [(i32, i32); 6] = [(4, 5), (10, 5), (15, 5), (4, 9), (12, 9), (17, 9)];
+pub const DOOR_TILES: [(i32, i32); 8] = [(3, 5), (8, 5), (14, 5), (19, 5), (5, 8), (9, 8), (13, 8), (19, 8)];
 
 /// Cara tuan rumah (buta) merasakan pencuri.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -352,7 +717,7 @@ pub fn draw_door(d: &Door, fog: f32, tx: Option<&tex::Tex>) {
     let c = tile_center(d.x, d.y);
     let sh = |col: Color| shade(col, fog);
     let wood = col(0.5, 0.32, 0.17);
-    let wall = col(0.84, 0.78, 0.68);
+    let wall = col(0.74, 0.70, 0.64);
     // tiang dinding di kiri dan kanan celah, dan dinding di atas pintu
     let jw = (TILE / 2.0 - DOOR_HALF) / 2.0;
     for sg in [-1.0f32, 1.0] {
@@ -394,55 +759,62 @@ pub struct Lamp {
     pub on: bool,
     /// sisa waktu percikan listrik setelah pecah
     pub spark: f32,
+    /// 0 = lampu gantung (ruang tamu, makan, kamar), 1 = lampu plafon datar (lorong, dapur, kamar mandi)
+    pub kind: u8,
 }
 
-const LAMPS0: [(i32, i32); 17] = [
-    (3, 2),
-    (7, 2),
-    (13, 2),
-    (17, 2),
-    (3, 4),
-    (10, 4),
-    (17, 4),
-    (4, 7),
-    (11, 7),
-    (17, 7),
-    (3, 8),
-    (10, 8),
-    (17, 8),
-    (3, 11),
-    (7, 11),
-    (12, 11),
-    (18, 11),
-];
-const LAMPS1: [(i32, i32); 16] = [
-    (3, 2),
-    (9, 2),
-    (17, 2),
-    (3, 4),
-    (10, 4),
-    (17, 4),
-    (4, 7),
-    (11, 7),
-    (17, 7),
-    (3, 8),
-    (10, 8),
-    (17, 8),
-    (3, 11),
-    (7, 11),
-    (12, 11),
-    (18, 11),
+impl Lamp {
+    /// Tinggi bohlam di atas lantai.
+    pub fn z(&self) -> f32 {
+        if self.kind == 1 {
+            LAMP_Z + 0.33
+        } else {
+            LAMP_Z
+        }
+    }
+}
+
+/// Letak lampu: (lantai, petak x, petak y, jenis). Satu lampu per ruangan, lorong tiap ~6 m.
+const LAMPS: [(usize, i32, i32, u8); 32] = [
+    (0, 3, 2, 1),
+    (0, 8, 2, 0),
+    (0, 13, 2, 0),
+    (0, 15, 3, 0),
+    (0, 19, 3, 0),
+    (0, 2, 6, 1),
+    (0, 5, 7, 1),
+    (0, 10, 6, 1),
+    (0, 12, 7, 1),
+    (0, 17, 6, 1),
+    (0, 20, 7, 1),
+    (0, 3, 10, 1),
+    (0, 5, 11, 0),
+    (0, 9, 10, 1),
+    (0, 13, 11, 0),
+    (0, 19, 10, 1),
+    (1, 3, 2, 0),
+    (1, 5, 3, 0),
+    (1, 9, 2, 1),
+    (1, 14, 3, 0),
+    (1, 19, 3, 0),
+    (1, 2, 6, 1),
+    (1, 5, 7, 1),
+    (1, 10, 6, 1),
+    (1, 12, 7, 1),
+    (1, 17, 6, 1),
+    (1, 20, 7, 1),
+    (1, 3, 10, 1),
+    (1, 5, 11, 0),
+    (1, 9, 10, 0),
+    (1, 14, 10, 0),
+    (1, 19, 10, 0),
 ];
 
 pub fn lamp_list() -> Vec<Lamp> {
-    let mut v = Vec::new();
-    for &(x, y) in LAMPS0.iter() {
-        v.push(Lamp { pos: tile_center(x, y), floor: 0, on: true, spark: 0.0 });
-    }
-    for &(x, y) in LAMPS1.iter() {
-        v.push(Lamp { pos: tile_center(x, y), floor: 1, on: true, spark: 0.0 });
-    }
-    v
+    LAMPS
+        .iter()
+        .map(|&(f, x, y, k)| Lamp { pos: tile_center(x, y), floor: f, on: true, spark: 0.0, kind: k })
+        .collect()
 }
 
 pub fn fog_of(b: f32) -> f32 {
@@ -469,7 +841,7 @@ pub struct HandHit {
     pub t: f32,
 }
 
-/// Bekas rabaan: bertahan beberapa detik di layar tuan rumah, lalu memudar.
+/// Bekas rabaan: titik kecil yang tidak pernah hilang, supaya tuan rumah ingat letak dinding dan perabot.
 #[derive(Clone, Copy)]
 pub struct HandTouch {
     pub p: Vec3,
@@ -500,7 +872,7 @@ impl Game {
             if !l.on || l.floor != f {
                 continue;
             }
-            let lp = vec3(l.pos.x, fb + LAMP_Z, l.pos.y);
+            let lp = vec3(l.pos.x, fb + l.z(), l.pos.y);
             let d = (lp - p).length();
             if d >= LAMP_R {
                 continue;
@@ -510,6 +882,18 @@ impl Game {
             }
             let a = 1.0 - d / LAMP_R;
             b += LAMP_I * a * a;
+        }
+        // cahaya bulan samar lewat jendela
+        for &(wf, wx, wy) in WINDOWS.iter() {
+            if wf != f {
+                continue;
+            }
+            let wc = tile_center(wx, wy) + window_inward(wx, wy) * 1.3;
+            let d = (vec2(p.x, p.z) - wc).length();
+            if d < 4.5 && los(&self.world, f, wc, vis) {
+                let a = 1.0 - d / 4.5;
+                b += 0.09 * a * a;
+            }
         }
         // kilatan moncong shotgun menerangi sekitarnya sesaat
         if self.host.flash > 0.0 && self.host.floor == f {
@@ -562,7 +946,7 @@ impl Game {
             if !l.on {
                 continue;
             }
-            let lp = vec3(l.pos.x, l.floor as f32 * FLOOR_H + LAMP_Z, l.pos.y);
+            let lp = vec3(l.pos.x, l.floor as f32 * FLOOR_H + l.z(), l.pos.y);
             let rel = lp - o3;
             let t = rel.dot(d3);
             if t < 0.3 || t > 18.0 {
@@ -686,11 +1070,6 @@ impl Game {
         vec2(DOOR_X, DOOR_Y)
     }
 
-    /// Kunci yang sudah ditemukan tetapi belum dipakai.
-    pub fn keys_in_hand(&self) -> usize {
-        self.keys.saturating_sub(self.locks_open)
-    }
-
     pub fn near_door(&self, pos: Vec2, floor: usize) -> bool {
         floor == 0 && (pos - Game::door_spot()).length() < 1.7
     }
@@ -708,12 +1087,13 @@ impl Game {
                 continue;
             }
             let wants = if t.human { self.inputs[i + 1].feel } else { true };
-            if wants {
+            // hanya pencuri yang MEMBAWA kunci di tangannya yang bisa membuka gembok
+            if wants && self.keys_of(i) > 0 {
                 worker = Some(i);
                 break;
             }
         }
-        if self.keys_in_hand() == 0 || worker.is_none() {
+        if worker.is_none() {
             self.lock_prog = (self.lock_prog - dt * 1.5).max(0.0);
             self.lock_snd = 0.0;
             return;
@@ -727,6 +1107,9 @@ impl Game {
         }
         if self.lock_prog >= LOCK_T {
             self.lock_prog = 0.0;
+            if let Some(w) = worker {
+                self.consume_key(w);
+            }
             self.locks_open += 1;
             let (p, f) = (Game::door_spot() - vec2(0.6, 0.0), 0);
             self.sfx_at_z(Sfx::Pickup, p, f, 1.2);
@@ -777,7 +1160,7 @@ impl Game {
                     return Some(Touched::Table);
                 }
             }
-            b'W' | b'K' | b'B' | b'S' => {
+            c if is_furn_char(c) => {
                 for (i, f) in self.world.furn.iter().enumerate() {
                     if f.floor == fl && f.tx == tx && f.ty == ty && f.contains(q, 0.0) && y < f.kind.dims().2 {
                         return Some(Touched::Furn(i));
@@ -805,10 +1188,29 @@ impl Game {
 
     /// Benda pertama yang tersentuh tangan tuan rumah (jangkauan terbatas).
     pub fn host_hand(&self) -> Option<HandHit> {
+        self.hand_ray(self.hand_dir())
+    }
+
+    /// Tiga sinar tangan sekaligus (bawah, tengah, atas) supaya satu sapuan membentuk pita titik di dinding.
+    pub fn host_hand_sweep(&self) -> Vec<HandHit> {
+        let base = self.hand_dir();
+        let yaw = base.z.atan2(base.x);
+        let pitch = base.y.clamp(-1.0, 1.0).asin();
+        let mut v = Vec::new();
+        for dp in [-0.4f32, 0.0, 0.4] {
+            let p = (pitch + dp).clamp(-1.4, 1.4);
+            let d = vec3(yaw.cos() * p.cos(), p.sin(), yaw.sin() * p.cos());
+            if let Some(h) = self.hand_ray(d) {
+                v.push(h);
+            }
+        }
+        v
+    }
+
+    fn hand_ray(&self, d: Vec3) -> Option<HandHit> {
         let h = &self.host;
         let hz = elev(h.pos, h.floor);
         let o = vec3(h.pos.x, hz + HOST_EYE - 0.25, h.pos.y);
-        let d = self.hand_dir();
         let d2 = vec2(d.x, d.z);
         let mut prev = o;
         let mut t = 0.2;
@@ -838,34 +1240,29 @@ impl Game {
         None
     }
 
-    /// Menyimpan bekas rabaan (tampilan saja; dijalankan di perangkat tuan rumah).
+    /// Menyimpan bekas rabaan sebagai titik kecil PERMANEN (tampilan saja; dijalankan di perangkat tuan rumah).
+    /// Tiap titik unik per kotak 12 cm, jadi sapuan berulang tidak menumpuk titik.
     pub fn update_touch(&mut self, dt: f32) {
         for t in self.touches.iter_mut() {
-            t.age += dt;
+            t.age = (t.age + dt).min(100.0);
         }
-        self.touches.retain(|t| t.age < TOUCH_LIFE);
         self.touch_cd = (self.touch_cd - dt).max(0.0);
         if !self.host.feel {
             return;
         }
-        if let Some(h) = self.host_hand() {
-            let near = self.touches.iter().position(|t| t.what == h.what && (t.p - h.p).length() < 0.2);
-            match near {
-                Some(i) => {
-                    self.touches[i].age = 0.0;
-                    self.touches[i].p = h.p;
-                }
-                None => {
-                    self.touches.push(HandTouch { p: h.p, n: h.n, what: h.what, age: 0.0 });
-                    if self.touches.len() > 90 {
-                        self.touches.remove(0);
-                    }
-                }
+        let hits = self.host_hand_sweep();
+        if hits.is_empty() {
+            return;
+        }
+        for h in hits {
+            let key = ((h.p.x / 0.12).floor() as i32, (h.p.y / 0.12).floor() as i32, (h.p.z / 0.12).floor() as i32);
+            if self.touches.len() < 30000 && self.touch_set.insert(key) {
+                self.touches.push(HandTouch { p: h.p, n: h.n, what: h.what, age: 0.0 });
             }
-            if self.touch_cd <= 0.0 {
-                self.touch_cd = 0.32;
-                self.sfx.push((Sfx::Touch, 0.55));
-            }
+        }
+        if self.touch_cd <= 0.0 {
+            self.touch_cd = 0.32;
+            self.sfx.push((Sfx::Touch, 0.55));
         }
     }
 
@@ -944,12 +1341,14 @@ pub fn draw_furn(fu: &Furn, fog: f32, tx: Option<&tex::Tex>) {
     };
     let bx = |x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32, c: Color| bt(x, y, z, hx, hy, hz, c, None);
     let st = fu.style;
+    let white = col(0.9, 0.91, 0.9);
+    let steel = col(0.62, 0.64, 0.67);
     match fu.kind {
         FKind::Wardrobe => {
-            let wood = if st == 1 { col(0.58, 0.42, 0.24) } else { col(0.36, 0.22, 0.12) };
-            let panel = if st == 1 { col(0.66, 0.5, 0.3) } else { col(0.45, 0.29, 0.16) };
-            let dark = col(0.12, 0.08, 0.05);
-            let brass = col(0.85, 0.7, 0.25);
+            let wood = if st == 1 { col(0.46, 0.34, 0.22) } else { col(0.30, 0.20, 0.13) };
+            let panel = if st == 1 { col(0.54, 0.41, 0.27) } else { col(0.38, 0.26, 0.17) };
+            let dark = col(0.10, 0.07, 0.05);
+            let brass = col(0.70, 0.58, 0.28);
             bt(0.0, h / 2.0, 0.0, w / 2.0, h / 2.0, d / 2.0, wood, gr);
             bx(0.0, 0.05, 0.02, w / 2.0 - 0.02, 0.05, d / 2.0 - 0.01, dark);
             bt(0.0, h - 0.03, 0.02, w / 2.0 + 0.03, 0.04, d / 2.0 + 0.03, panel, gr);
@@ -960,19 +1359,20 @@ pub fn draw_furn(fu: &Furn, fog: f32, tx: Option<&tex::Tex>) {
             bx(0.0, h / 2.0, d / 2.0 + 0.012, 0.008, h / 2.0 - 0.2, 0.006, dark);
         }
         FKind::Shelf => {
-            let wood = col(0.4, 0.26, 0.13);
-            let back = col(0.22, 0.14, 0.08);
+            let wood = col(0.34, 0.24, 0.15);
+            let back = col(0.20, 0.14, 0.09);
             bt(-(w / 2.0 - 0.02), h / 2.0, 0.0, 0.02, h / 2.0, d / 2.0, wood, gr);
             bt(w / 2.0 - 0.02, h / 2.0, 0.0, 0.02, h / 2.0, d / 2.0, wood, gr);
             bx(0.0, h / 2.0, -d / 2.0 + 0.01, w / 2.0, h / 2.0, 0.01, back);
             bt(0.0, h - 0.015, 0.0, w / 2.0, 0.015, d / 2.0, wood, gr);
+            // buku berwarna kalem (cokelat, abu, hijau lumut, krem)
             let pal = [
-                col(0.6, 0.15, 0.15),
-                col(0.15, 0.3, 0.55),
-                col(0.2, 0.5, 0.3),
-                col(0.7, 0.55, 0.2),
-                col(0.4, 0.25, 0.5),
-                col(0.85, 0.8, 0.7),
+                col(0.40, 0.30, 0.25),
+                col(0.30, 0.33, 0.36),
+                col(0.36, 0.40, 0.34),
+                col(0.55, 0.48, 0.38),
+                col(0.28, 0.26, 0.28),
+                col(0.62, 0.58, 0.50),
             ];
             for row in 0..5 {
                 let yb = 0.05 + row as f32 * 0.4;
@@ -994,12 +1394,12 @@ pub fn draw_furn(fu: &Furn, fog: f32, tx: Option<&tex::Tex>) {
             }
         }
         FKind::Bed => {
-            let wood = col(0.35, 0.21, 0.11);
-            let linen = col(0.92, 0.92, 0.95);
+            let wood = col(0.30, 0.20, 0.12);
+            let linen = col(0.88, 0.87, 0.84);
             let blanket = match st {
-                0 => col(0.2, 0.35, 0.65),
-                1 => col(0.65, 0.2, 0.22),
-                _ => col(0.25, 0.5, 0.35),
+                0 => col(0.33, 0.38, 0.46),
+                1 => col(0.50, 0.38, 0.36),
+                _ => col(0.42, 0.48, 0.42),
             };
             bt(0.0, 0.2, 0.0, w / 2.0, 0.12, d / 2.0, wood, gr);
             bt(0.0, 0.38, 0.0, w / 2.0 - 0.04, 0.1, d / 2.0 - 0.05, linen, wv);
@@ -1012,11 +1412,11 @@ pub fn draw_furn(fu: &Furn, fog: f32, tx: Option<&tex::Tex>) {
         }
         FKind::Sofa => {
             let fab = match st {
-                0 => col(0.5, 0.14, 0.17),
-                1 => col(0.2, 0.34, 0.52),
-                _ => col(0.3, 0.45, 0.3),
+                0 => col(0.36, 0.34, 0.32),
+                1 => col(0.45, 0.42, 0.36),
+                _ => col(0.30, 0.34, 0.38),
             };
-            let light = col((fab.r + 0.12).min(1.0), (fab.g + 0.12).min(1.0), (fab.b + 0.12).min(1.0));
+            let light = col((fab.r + 0.08).min(1.0), (fab.g + 0.08).min(1.0), (fab.b + 0.08).min(1.0));
             bt(0.0, 0.2, 0.0, w / 2.0, 0.2, d / 2.0, fab, wv);
             for sg in [-1.0f32, 1.0] {
                 bt(sg * 0.46, 0.46, 0.1, 0.44, 0.08, 0.34, light, wv);
@@ -1024,11 +1424,130 @@ pub fn draw_furn(fu: &Furn, fog: f32, tx: Option<&tex::Tex>) {
             }
             bt(0.0, 0.62, -d / 2.0 + 0.1, w / 2.0 - 0.15, 0.25, 0.1, fab, wv);
         }
+        FKind::Counter => {
+            let body = col(0.52, 0.48, 0.43);
+            let door = col(0.58, 0.54, 0.49);
+            let top = if st == 1 { col(0.14, 0.14, 0.15) } else { col(0.42, 0.33, 0.24) };
+            let dark = col(0.10, 0.10, 0.11);
+            bx(0.0, 0.43, 0.0, w / 2.0, 0.43, d / 2.0, body);
+            bx(0.0, 0.88, 0.0, w / 2.0 + 0.01, 0.02, d / 2.0 + 0.02, top);
+            for k in [-1.0f32, 0.0, 1.0] {
+                bx(k * w / 3.0, 0.42, d / 2.0 + 0.005, w / 6.0 - 0.02, 0.36, 0.006, door);
+                bx(k * w / 3.0 + 0.1, 0.7, d / 2.0 + 0.02, 0.1, 0.012, 0.012, steel);
+            }
+            if st == 1 {
+                // kompor: empat tungku dan kenop
+                for (bxp, bzp) in [(-0.4f32, -0.12f32), (0.4, -0.12), (-0.4, 0.14), (0.4, 0.14)] {
+                    bx(bxp, 0.905, bzp, 0.1, 0.006, 0.1, dark);
+                }
+                for k in 0..4 {
+                    bx(-0.45 + k as f32 * 0.3, 0.8, d / 2.0 + 0.02, 0.03, 0.03, 0.02, dark);
+                }
+            } else if st == 2 {
+                // bak cuci dan keran
+                bx(0.0, 0.895, 0.0, 0.38, 0.008, 0.2, steel);
+                bx(0.0, 0.88, 0.0, 0.33, 0.01, 0.16, dark);
+                bx(0.0, 1.0, -d / 2.0 + 0.08, 0.015, 0.1, 0.015, steel);
+                bx(0.0, 1.09, -d / 2.0 + 0.16, 0.012, 0.012, 0.09, steel);
+            }
+        }
+        FKind::Fridge => {
+            let body = col(0.80, 0.82, 0.84);
+            let dark = col(0.2, 0.2, 0.22);
+            bx(0.0, h / 2.0, 0.0, w / 2.0, h / 2.0, d / 2.0, body);
+            bx(0.0, 1.18, d / 2.0 + 0.004, w / 2.0 - 0.01, 0.006, 0.004, dark);
+            bx(0.3, 1.45, d / 2.0 + 0.02, 0.012, 0.22, 0.012, dark);
+            bx(0.3, 0.75, d / 2.0 + 0.02, 0.012, 0.22, 0.012, dark);
+        }
+        FKind::Toilet => {
+            bx(0.0, 0.2, 0.08, 0.19, 0.2, 0.3, white);
+            bx(0.0, 0.43, 0.1, 0.18, 0.015, 0.26, col(0.84, 0.85, 0.84));
+            bx(0.0, 0.58, -d / 2.0 + 0.1, 0.2, 0.2, 0.1, white);
+            bx(0.0, 0.8, -d / 2.0 + 0.1, 0.03, 0.015, 0.03, steel);
+        }
+        FKind::Vanity => {
+            bx(0.0, 0.4, 0.0, w / 2.0, 0.4, d / 2.0, col(0.62, 0.58, 0.52));
+            bx(0.0, 0.82, 0.0, w / 2.0 + 0.01, 0.02, d / 2.0 + 0.01, white);
+            bx(0.0, 0.835, 0.03, 0.2, 0.01, 0.15, col(0.8, 0.82, 0.82));
+            bx(0.0, 0.95, -d / 2.0 + 0.08, 0.012, 0.1, 0.012, steel);
+            bx(0.0, 1.0, -d / 2.0 + 0.14, 0.01, 0.01, 0.07, steel);
+            // cermin di dinding
+            bx(0.0, 1.55, -d / 2.0 + 0.01, w / 2.0 - 0.1, 0.4, 0.01, col(0.62, 0.7, 0.74));
+        }
+        FKind::Bath => {
+            bx(0.0, 0.27, 0.0, w / 2.0, 0.27, d / 2.0, white);
+            bx(0.0, 0.545, 0.0, w / 2.0 - 0.07, 0.008, d / 2.0 - 0.07, col(0.74, 0.77, 0.79));
+            bx(-w / 2.0 + 0.12, 0.7, -d / 2.0 + 0.05, 0.02, 0.1, 0.02, steel);
+        }
+        FKind::Desk => {
+            let wood = col(0.36, 0.26, 0.18);
+            bt(0.0, 0.74, 0.0, w / 2.0, 0.02, d / 2.0, wood, gr);
+            for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                bx(sx * (w / 2.0 - 0.04), 0.36, sz * (d / 2.0 - 0.04), 0.03, 0.36, 0.03, wood);
+            }
+            bt(w / 2.0 - 0.28, 0.55, 0.0, 0.24, 0.18, d / 2.0 - 0.04, col(0.30, 0.21, 0.14), gr);
+            bx(w / 2.0 - 0.28, 0.58, d / 2.0 - 0.03, 0.04, 0.012, 0.012, steel);
+        }
+        FKind::Nightstand => {
+            let wood = col(0.34, 0.24, 0.16);
+            bt(0.0, 0.27, 0.0, w / 2.0, 0.27, d / 2.0, wood, gr);
+            bx(0.0, 0.36, d / 2.0 + 0.004, w / 2.0 - 0.04, 0.08, 0.006, col(0.24, 0.17, 0.11));
+            bx(0.0, 0.36, d / 2.0 + 0.02, 0.025, 0.012, 0.012, col(0.7, 0.58, 0.28));
+        }
+        FKind::Chair => {
+            let wood = col(0.33, 0.24, 0.17);
+            bx(0.0, 0.45, 0.0, 0.22, 0.03, 0.22, wood);
+            for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                bx(sx * 0.19, 0.22, sz * 0.19, 0.02, 0.22, 0.02, wood);
+            }
+            bx(0.0, 0.7, -0.2, 0.22, 0.2, 0.02, wood);
+        }
+        FKind::Cabinet => {
+            let wood = if st == 1 { col(0.42, 0.32, 0.22) } else { col(0.32, 0.22, 0.15) };
+            bt(0.0, 0.4, 0.0, w / 2.0, 0.4, d / 2.0, wood, gr);
+            bt(0.0, 0.82, 0.0, w / 2.0 + 0.01, 0.02, d / 2.0 + 0.01, col(0.24, 0.17, 0.11), gr);
+            for k in [-1.0f32, 1.0] {
+                bx(k * w / 4.0, 0.4, d / 2.0 + 0.004, w / 4.0 - 0.03, 0.33, 0.006, col(0.38, 0.28, 0.19));
+                bx(k * 0.06, 0.45, d / 2.0 + 0.02, 0.01, 0.05, 0.01, steel);
+            }
+            if fu.has_tv() {
+                bx(0.0, 0.89, 0.0, 0.14, 0.04, 0.1, col(0.08, 0.08, 0.09));
+                bx(0.0, 1.2, 0.0, 0.55, 0.3, 0.02, col(0.05, 0.05, 0.06));
+                bx(0.0, 1.2, 0.022, 0.52, 0.27, 0.002, col(0.09, 0.1, 0.12));
+            }
+        }
+        FKind::Plant => {
+            bx(0.0, 0.15, 0.0, 0.15, 0.15, 0.15, col(0.42, 0.30, 0.23));
+            let leaf = col(0.15, 0.27, 0.17);
+            let leaf2 = col(0.2, 0.32, 0.2);
+            draw_sphere(origin + u * 0.58, 0.2, None, shade(leaf, fog));
+            draw_sphere(origin + u * 0.8 + s * 0.08, 0.17, None, shade(leaf2, fog));
+            draw_sphere(origin + u * 0.45 - s * 0.1 + o * 0.06, 0.15, None, shade(leaf2, fog));
+        }
     }
 }
 
 pub fn draw_lamp(l: &Lamp, time: f32) {
     let base = l.floor as f32 * FLOOR_H;
+    if l.kind == 1 {
+        // lampu plafon datar
+        let cc = vec3(l.pos.x, base + WALL_H - 0.04, l.pos.y);
+        let dome = if l.on { col(0.95, 0.92, 0.82) } else { col(0.3, 0.28, 0.26) };
+        draw_cube(cc, vec3(0.55, 0.08, 0.55), None, dome);
+        if l.on {
+            let flick = 0.9 + 0.1 * (time * 17.0 + l.pos.x).sin();
+            let bulb = cc - vec3(0.0, 0.08, 0.0);
+            draw_sphere(bulb, 0.2, None, Color::new(1.0, 0.95, 0.75, 0.12 * flick));
+        } else if l.spark > 0.0 {
+            let bulb = cc - vec3(0.0, 0.08, 0.0);
+            for i in 0..7 {
+                let a = i as f32 * 0.9 + l.spark * 13.0;
+                let e = bulb + vec3(a.cos() * 0.3, -0.3 - 0.1 * (i % 3) as f32, a.sin() * 0.3);
+                draw_line_3d(bulb, e, Color::new(1.0, 0.8, 0.3, l.spark.min(1.0)));
+            }
+        }
+        return;
+    }
     let top = vec3(l.pos.x, base + WALL_H, l.pos.y);
     let y0 = base + LAMP_Z - 0.1;
     draw_line_3d(top, vec3(top.x, y0 + 0.21, top.z), col(0.08, 0.08, 0.08));
@@ -1062,10 +1581,18 @@ pub fn draw_lamp(l: &Lamp, time: f32) {
 impl Game {
     /// Bekas rabaan, tampak sebagai bidang tangan yang memudar di layar tuan rumah.
     pub fn draw_touches(&self) {
+        let hp = vec3(self.host.pos.x, self.host.floor as f32 * FLOOR_H + 1.0, self.host.pos.y);
+        let mut drawn = 0;
         for t in &self.touches {
-            let k = (1.0 - t.age / TOUCH_LIFE).clamp(0.0, 1.0);
-            let a = k.powf(1.3) * 0.9;
-            let fresh = if t.age < 0.25 { 1.0 } else { 0.0 };
+            if drawn >= 2500 {
+                break;
+            }
+            if (t.p.y / FLOOR_H).floor() as i32 != self.host.floor as i32 {
+                continue;
+            }
+            if (t.p.x - hp.x).abs() > 9.0 || (t.p.z - hp.z).abs() > 9.0 {
+                continue;
+            }
             let (r, g, b) = match t.what {
                 Touched::Wall | Touched::Stair => (0.35, 0.8, 1.0),
                 Touched::Table => (0.6, 0.9, 0.5),
@@ -1073,43 +1600,181 @@ impl Game {
                 Touched::Item(_) => (1.0, 0.9, 0.3),
                 Touched::Frame(_) => (0.9, 0.6, 1.0),
             };
-            let c = Color::new(r, g, b, a);
-            let n3 = vec3(t.n.x, 0.0, t.n.y);
-            let along = vec3(-t.n.y, 0.0, t.n.x);
-            let up = vec3(0.0, 1.0, 0.0);
-            let (hw, hh) = match t.what {
-                Touched::Frame(_) => (0.3, 0.26),
-                Touched::Item(_) => (0.12, 0.12),
-                _ => (0.28, 0.28),
-            };
-            let o = t.p + n3 * 0.02;
-            let (p1, p2, p3, p4) = (
-                o + along * hw + up * hh,
-                o - along * hw + up * hh,
-                o - along * hw - up * hh,
-                o + along * hw - up * hh,
-            );
-            draw_line_3d(p1, p2, c);
-            draw_line_3d(p2, p3, c);
-            draw_line_3d(p3, p4, c);
-            draw_line_3d(p4, p1, c);
-            draw_line_3d(p1, p3, Color::new(r, g, b, a * 0.4));
-            draw_line_3d(p2, p4, Color::new(r, g, b, a * 0.4));
-            draw_sphere(t.p, 0.03 + 0.03 * fresh, None, Color::new(1.0, 1.0, 1.0, (a + fresh).min(1.0)));
-            // bentuk perabot yang sedang diraba terasa samar
-            if let Touched::Furn(i) = t.what {
-                if let Some(f) = self.world.furn.get(i) {
-                    let c2 = f.center();
-                    let hf = f.half();
-                    let (_, _, fh) = f.kind.dims();
-                    let base = f.floor as f32 * FLOOR_H;
-                    draw_cube_wires(
-                        vec3(c2.x, base + fh / 2.0, c2.y),
-                        vec3(hf.x * 2.0, fh, hf.y * 2.0),
-                        Color::new(r, g, b, a * 0.35),
-                    );
-                }
+            let fresh = t.age < 0.25;
+            let sz = if fresh { 0.07 } else { 0.035 };
+            let c = if fresh { Color::new(1.0, 1.0, 1.0, 1.0) } else { Color::new(r, g, b, 0.95) };
+            let o = t.p + vec3(t.n.x, 0.0, t.n.y) * 0.015;
+            draw_cube(o, vec3(sz, sz, sz), None, c);
+            drawn += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- jendela, lis dinding, karpet, pemandangan malam
+
+/// Pohon dan semak di halaman: (x, z, skala).
+const TREES: [(f32, f32, f32); 14] = [
+    (-6.0, -5.0, 1.2),
+    (-8.0, 7.0, 1.0),
+    (-5.0, 17.0, 1.3),
+    (-9.0, 25.0, 1.1),
+    (7.0, -7.0, 1.2),
+    (22.0, -9.0, 1.4),
+    (38.0, -6.0, 1.0),
+    (51.0, 3.0, 1.2),
+    (50.0, 13.0, 1.0),
+    (53.0, 23.0, 1.3),
+    (10.0, 36.0, 1.1),
+    (26.0, 37.0, 1.3),
+    (42.0, 35.0, 1.0),
+    (-4.0, 33.0, 1.2),
+];
+
+impl Game {
+    /// Dinding dengan lubang jendela: bagian bawah, atas, dua tiang, bingkai, ambang, dan tirai.
+    pub fn draw_window(&self, vf: usize, x: i32, y: i32, fg: f32, st: &RoomStyle, tp: Option<&Texture2D>) {
+        let base = vf as f32 * FLOOR_H;
+        let c = tile_center(x, y);
+        let n = window_inward(x, y);
+        let n3 = vec3(n.x, 0.0, n.y);
+        let a3 = vec3(-n.y, 0.0, n.x);
+        let ctr = vec3(c.x, base, c.y);
+        let wall = shade(st.wall, fg);
+        let (sill, head) = (0.95f32, 2.2f32);
+        let half = TILE / 2.0;
+        let ph = (head - sill) / 2.0;
+        let up = |h: f32| vec3(0.0, h, 0.0);
+        obox_t(ctr + up(sill / 2.0), a3 * half, up(sill / 2.0), n3 * half, wall, false, tp);
+        obox_t(ctr + up((head + WALL_H) / 2.0), a3 * half, up((WALL_H - head) / 2.0), n3 * half, wall, false, tp);
+        for sg in [-1.0f32, 1.0] {
+            obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * half, wall, false, tp);
+        }
+        // bingkai kayu putih di sisi dalam
+        let frame = shade(col(0.80, 0.78, 0.74), fg);
+        let fi = ctr + n3 * (half - 0.05);
+        obox_t(fi + up(sill + 0.03), a3 * 0.62, up(0.03), n3 * 0.05, frame, false, None);
+        obox_t(fi + up(head - 0.03), a3 * 0.62, up(0.03), n3 * 0.05, frame, false, None);
+        for sg in [-1.0f32, 1.0] {
+            obox_t(fi + a3 * (sg * 0.6) + up(sill + ph), a3 * 0.03, up(ph), n3 * 0.05, frame, false, None);
+        }
+        // palang tengah
+        obox_t(fi + up(sill + ph), a3 * 0.02, up(ph), n3 * 0.02, frame, false, None);
+        obox_t(fi + up(sill + ph), a3 * 0.6, up(0.02), n3 * 0.02, frame, false, None);
+        // ambang jendela menonjol ke dalam ruangan
+        obox_t(ctr + n3 * (half + 0.04) + up(sill), a3 * 0.75, up(0.025), n3 * 0.1, frame, false, None);
+        // tirai kain kalem di kiri-kanan dan batang gorden
+        let curtain = shade(col(0.38, 0.34, 0.31), fg);
+        for sg in [-1.0f32, 1.0] {
+            obox_t(ctr + n3 * (half + 0.03) + a3 * (sg * 0.8) + up(1.5), a3 * 0.14, up(0.85), n3 * 0.03, curtain, true, None);
+        }
+        obox_t(ctr + n3 * (half + 0.03) + up(2.38), a3 * 0.98, up(0.015), n3 * 0.015, shade(col(0.2, 0.17, 0.14), fg), false, None);
+    }
+
+    /// Panel bawah (kayu / keramik) dan plint pada sisi dinding yang menghadap ruangan.
+    pub fn draw_wall_trim(&self, vf: usize, x: i32, y: i32, fg: f32, tx: Option<&tex::Tex>) {
+        let base = vf as f32 * FLOOR_H;
+        let c = tile_center(x, y);
+        let gr = tx.map(|t| &t.grain);
+        let tl = tx.map(|t| &t.tiles);
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx >= MW as i32 || ny >= MH as i32 {
+                continue;
             }
+            if matches!(self.world.at(vf, nx, ny), b'#' | b'X' | b'P') {
+                continue;
+            }
+            let st = style_at(vf, nx, ny);
+            let n3 = vec3(dx as f32, 0.0, dy as f32);
+            let a3 = vec3(-(dy as f32), 0.0, dx as f32);
+            let face = vec3(c.x, base, c.y) + n3 * (TILE / 2.0);
+            let up = |h: f32| vec3(0.0, h, 0.0);
+            if let Some((wc, wh, tiled)) = st.wain {
+                let t = if tiled { tl } else { gr };
+                obox_t(face + n3 * 0.012 + up(wh / 2.0), a3 * (TILE / 2.0), up(wh / 2.0), n3 * 0.012, shade(wc, fg), false, t);
+                obox_t(face + n3 * 0.025 + up(wh), a3 * (TILE / 2.0), up(0.025), n3 * 0.025, shade(st.base, fg), false, None);
+            }
+            obox_t(face + n3 * 0.03 + up(0.07), a3 * (TILE / 2.0), up(0.07), n3 * 0.03, shade(st.base, fg), false, None);
+        }
+    }
+
+    /// Karpet ruangan dan karpet panjang di lorong (semua warna kalem).
+    pub fn draw_rugs(&self, vf: usize, cam: Vec3) {
+        let base = vf as f32 * FLOOR_H;
+        let wv = tex::textures();
+        let wv = wv.as_ref().map(|t| &t.weave);
+        for &(f, tx, ty, hx, hz, c) in RUGS.iter() {
+            if f != vf {
+                continue;
+            }
+            let ctr = tile_center(tx, ty);
+            if (ctr - vec2(cam.x, cam.z)).length() > 16.0 {
+                continue;
+            }
+            let fg = self.fog_at(vec3(ctr.x, base + 0.03, ctr.y), vf, ctr, cam);
+            draw_cube(
+                vec3(ctr.x, base + 0.012, ctr.y),
+                vec3(hx * 2.0, 0.024, hz * 2.0),
+                wv,
+                shade(Color::new(c[0], c[1], c[2], 1.0), fg),
+            );
+        }
+        // karpet panjang di tengah lorong (dua petak tinggi: y 6..7, sumbu z = 14)
+        let zc = 7.0 * TILE;
+        for x in 1..=20 {
+            if x == 7 || x == 14 {
+                continue;
+            }
+            let p = vec2(x as f32 * TILE + TILE / 2.0, zc);
+            if (p - vec2(cam.x, cam.z)).length() > 16.0 {
+                continue;
+            }
+            let fg = self.fog_at(vec3(p.x, base + 0.03, p.y), vf, p, cam);
+            draw_cube(vec3(p.x, base + 0.012, p.y), vec3(TILE, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
+        }
+    }
+
+    /// Halaman di luar rumah pada malam hari: tanah, pagar, pohon, lampu jalan, bulan, dan bintang.
+    pub fn draw_exterior(&self, cam: Vec3) {
+        let w = MW as f32 * TILE;
+        let d = MH as f32 * TILE;
+        draw_cube(vec3(w / 2.0, -0.6, d / 2.0), vec3(w + 200.0, 1.0, d + 200.0), None, Color::new(0.04, 0.07, 0.055, 1.0));
+        // jalan setapak ke pintu depan
+        draw_cube(vec3(w + 6.0, -0.09, 25.0), vec3(12.0, 0.02, 3.0), None, Color::new(0.16, 0.16, 0.17, 1.0));
+        // pagar rendah mengelilingi halaman
+        let fence = Color::new(0.09, 0.09, 0.10, 1.0);
+        draw_cube(vec3(w / 2.0, 0.5, -11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
+        draw_cube(vec3(w / 2.0, 0.5, d + 11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
+        draw_cube(vec3(-12.0, 0.5, d / 2.0), vec3(0.3, 1.0, d + 22.0), None, fence);
+        draw_cube(vec3(w + 12.0, 0.5, d / 2.0 - 8.0), vec3(0.3, 1.0, d - 14.0), None, fence);
+        // pohon
+        let trunk = Color::new(0.06, 0.045, 0.035, 1.0);
+        let leaf = Color::new(0.03, 0.08, 0.05, 1.0);
+        let leaf2 = Color::new(0.04, 0.10, 0.06, 1.0);
+        for &(tx, tz, s) in TREES.iter() {
+            if (vec2(tx, tz) - vec2(cam.x, cam.z)).length() > 48.0 {
+                continue;
+            }
+            draw_cube(vec3(tx, 1.6 * s, tz), vec3(0.45 * s, 3.2 * s, 0.45 * s), None, trunk);
+            draw_sphere(vec3(tx, 4.4 * s, tz), 1.9 * s, None, leaf);
+            draw_sphere(vec3(tx + 0.9 * s, 3.5 * s, tz + 0.4 * s), 1.4 * s, None, leaf2);
+            draw_sphere(vec3(tx - 0.8 * s, 3.7 * s, tz - 0.5 * s), 1.5 * s, None, leaf);
+        }
+        // lampu jalan di dekat pintu depan
+        let lamp = vec3(w + 5.0, 0.0, 19.0);
+        draw_cube(lamp + vec3(0.0, 1.9, 0.0), vec3(0.14, 3.8, 0.14), None, Color::new(0.08, 0.08, 0.09, 1.0));
+        draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 0.28, None, Color::new(1.0, 0.93, 0.7, 1.0));
+        draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 1.1, None, Color::new(1.0, 0.9, 0.6, 0.10));
+        // bulan dan bintang (jauh, tidak ikut bergeser saat berjalan)
+        draw_sphere(vec3(-90.0, 70.0, -60.0), 7.0, None, Color::new(0.94, 0.95, 1.0, 1.0));
+        draw_sphere(vec3(-90.0, 70.0, -60.0), 11.0, None, Color::new(0.8, 0.85, 1.0, 0.07));
+        for i in 0..70 {
+            let a = hash3(i, 1, 77) * 2.0 * PI;
+            let e = 0.12 + hash3(i, 2, 77) * 1.3;
+            let dir = vec3(a.cos() * e.cos(), e.sin(), a.sin() * e.cos());
+            let tw = 0.6 + 0.4 * (self.time * (0.8 + hash3(i, 3, 77)) + i as f32).sin();
+            let sz = 0.5 + hash3(i, 4, 77) * 0.7;
+            draw_cube(cam + dir * 300.0, vec3(sz, sz, sz), None, Color::new(0.85 * tw, 0.88 * tw, 1.0 * tw, 1.0));
         }
     }
 }

@@ -9,6 +9,8 @@ pub struct Tex {
     pub planks: [Texture2D; 3],
     pub grain: Texture2D,
     pub weave: Texture2D,
+    /// ubin keramik 4x4 per petak (dapur, kamar mandi, ruang depan)
+    pub tiles: Texture2D,
 }
 
 thread_local! {
@@ -25,6 +27,7 @@ pub fn init() {
         planks: [planks(11), planks(12), planks(13)],
         grain: grain(5),
         weave: weave(),
+        tiles: tiles(),
     };
     TEX.with(|c| *c.borrow_mut() = Some(t));
 }
@@ -125,5 +128,20 @@ fn weave() -> Texture2D {
         let cell = ((x / 2 + y / 2) % 2) as f32;
         let thread = hash((x / 2) as i32, (y / 2) as i32, 77) * 0.08;
         0.82 + 0.1 * cell + thread - 0.04 * ((x % 2) as f32 + (y % 2) as f32) * 0.5
+    })
+}
+
+/// Ubin keramik: 4x4 ubin per tekstur, nat gelap di tepi, tiap ubin sedikit beda nada.
+fn tiles() -> Texture2D {
+    build(128, |u, v, x, y| {
+        let (cu, cv) = ((u * 4.0).floor() as i32, (v * 4.0).floor() as i32);
+        let (fu, fv) = ((u * 4.0).fract(), (v * 4.0).fract());
+        let tone = 0.9 + 0.1 * hash(cu, cv, 21);
+        let mut val = tone - hash(x as i32, y as i32, 3) * 0.03;
+        let edge = fu.min(1.0 - fu).min(fv.min(1.0 - fv));
+        if edge < 0.025 {
+            val *= 0.5;
+        }
+        val
     })
 }

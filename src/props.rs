@@ -74,6 +74,10 @@ impl Kind {
     pub fn tall(self) -> bool {
         matches!(self, Kind::Vase | Kind::Crystal | Kind::Trophy)
     }
+    /// Barang besar/berat: memakai KEDUA tangan (tidak bisa ganti slot, tidak bisa memegang barang lain, tidak bisa lari).
+    pub fn two_handed(self) -> bool {
+        matches!(self, Kind::Vase | Kind::Gold | Kind::Sack)
+    }
     pub fn radius(self) -> f32 {
         match self {
             Kind::Key => 0.1,
@@ -138,6 +142,8 @@ pub struct Item {
     pub yaw: f32,
     pub tilt: f32,
     pub taken: bool,
+    /// kunci yang sudah dipakai membuka gembok (hilang selamanya)
+    pub used: bool,
     pub broken: bool,
     pub moving: bool,
     pub phase: f32,
@@ -157,6 +163,7 @@ impl Item {
             yaw,
             tilt: 0.0,
             taken: false,
+            used: false,
             broken: false,
             moving: false,
             phase: 0.0,
@@ -178,6 +185,28 @@ impl Item {
         self.vz += up / (0.5 + m * 0.15);
         self.moving = true;
         self.knock_cd = 0.5;
+    }
+}
+
+// ---------------------------------------------------------------- inventori pencuri
+
+/// Dua tangan = dua slot. Barang besar (`two_handed`) memakai kedua tangan dan disimpan di slot 0.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Carry {
+    /// indeks barang di `Game::items`
+    pub slot: [Option<usize>; 2],
+    /// slot yang sedang dipegang
+    pub sel: usize,
+    /// kedua tangan terpakai satu barang besar
+    pub two: bool,
+}
+
+impl Carry {
+    pub fn count(&self) -> usize {
+        self.slot.iter().filter(|s| s.is_some()).count()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
     }
 }
 
@@ -207,7 +236,7 @@ fn item_blocked(world: &World, f: usize, p: Vec2, r: f32, z: f32) -> bool {
                 }
             }
             // perabot rendah menahan barang yang meluncur di lantai
-            b'W' | b'K' | b'B' | b'S' => {
+            c if is_furn_char(c) => {
                 // perabot menahan barang yang lebih rendah dari permukaannya
                 if let Some(fu) = world.furn.iter().find(|fu| fu.floor == f && fu.contains(q, 0.0)) {
                     let top = fu.kind.surface().unwrap_or(fu.kind.dims().2);
@@ -345,7 +374,7 @@ pub fn place_frames(world: &World) -> Vec<Frame> {
         let mut cand: Vec<(i32, i32, i32, i32)> = Vec::new();
         for y in 1..MH as i32 - 1 {
             for x in 1..MW as i32 - 1 {
-                if world.at(f, x, y) != b'#' {
+                if world.at(f, x, y) != b'#' || is_window(f, x, y) {
                     continue;
                 }
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -537,14 +566,7 @@ pub fn draw_item(it: &Item, fog: f32) {
             limb(at(-0.1, 0.05, 0.0), at(0.13, 0.05, 0.0), 0.03, gold, true);
             obox(at(0.1, 0.04, 0.03), side * 0.012, up * 0.015, fwd * 0.03, gold, true);
             obox(at(0.13, 0.04, 0.03), side * 0.012, up * 0.015, fwd * 0.03, gold, true);
-            // cahaya penanda agar kunci mudah dicari
-            let glow = 0.18 + 0.08 * (it.phase * 3.0).sin();
-            draw_sphere(at(0.0, 0.14, 0.0), glow, None, Color::new(1.0, 0.85, 0.1, 0.18));
-            draw_line_3d(
-                at(0.0, 0.1, 0.0),
-                vec3(p.x, base_y + WALL_H, p.z),
-                shade(Color::new(1.0, 0.85, 0.1, 1.0), fog * 0.6),
-            );
+            // kunci kecil dan tanpa cahaya penanda: harus dicari sendiri
         }
         Kind::Vase => {
             let gold = sh(col(0.95, 0.75, 0.2));
@@ -872,31 +894,226 @@ impl Game {
         best.map(|b| b.1)
     }
 
+    /// Apakah pencuri `ti` masih punya tangan kosong untuk barang jenis `k`?
+    pub fn can_take_kind(&self, ti: usize, k: Kind) -> bool {
+        let c = &self.thieves[ti].carry;
+        if c.two {
+            return false;
+        }
+        if k.two_handed() {
+            c.slot[0].is_none() && c.slot[1].is_none()
+        } else {
+            c.slot.iter().any(|s| s.is_none())
+        }
+    }
+
+    /// Jumlah kunci yang sedang dibawa pencuri `ti`.
+    pub fn keys_of(&self, ti: usize) -> usize {
+        self.thieves[ti].carry.slot.iter().flatten().filter(|&&k| self.items[k].kind == Kind::Key).count()
+    }
+
+    /// Jumlah kunci yang sedang dibawa semua pencuri.
+    pub fn keys_carried(&self) -> usize {
+        (0..self.thieves.len()).map(|i| self.keys_of(i)).sum()
+    }
+
+    /// Kunci yang masih tergeletak di rumah (belum diambil, belum dipakai).
+    pub fn keys_on_map(&self) -> usize {
+        self.items.iter().filter(|it| it.kind == Kind::Key && !it.taken && !it.used && !it.broken).count()
+    }
+
+    /// Nilai harta (bukan kunci) yang sedang dibawa pencuri yang masih hidup.
+    pub fn carried_loot(&self) -> u32 {
+        let mut v = 0;
+        for t in self.thieves.iter().filter(|t| t.alive) {
+            for &k in t.carry.slot.iter().flatten() {
+                v += self.items[k].kind.value();
+            }
+        }
+        v
+    }
+
+    /// Pengali kecepatan jalan: makin berat bawaan makin lambat.
+    pub fn carry_speed(&self, ti: usize) -> f32 {
+        let m: f32 = self.thieves[ti].carry.slot.iter().flatten().map(|&k| self.items[k].kind.mass()).sum();
+        1.0 / (1.0 + 0.03 * m)
+    }
+
     /// Pencuri `ti` mengambil barang terdekat di depannya (tombol AMBIL / klik).
+    /// Hanya dua tangan: barang besar memakai kedua tangan, dan barang tidak masuk bila tangan penuh.
     pub fn take_item(&mut self, ti: usize) -> bool {
         let Some(k) = self.take_target(ti) else { return false };
-        let (kind, pos, floor, z) = {
+        let kind = self.items[k].kind;
+        let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
+        if !self.can_take_kind(ti, kind) {
+            if me == Some(ti) {
+                let m = if self.thieves[ti].carry.two {
+                    "Kedua tangan penuh! Buang barangnya dulu (G)".to_string()
+                } else if kind.two_handed() {
+                    format!("{} terlalu besar: kosongkan kedua tangan dulu", kind.name())
+                } else {
+                    "Tangan penuh! Buang satu barang dulu (G)".to_string()
+                };
+                self.say(&m, 2.0);
+            }
+            return false;
+        }
+        let (pos, floor, z) = {
             let it = &mut self.items[k];
             it.taken = true;
             it.moving = false;
-            (it.kind, it.pos, it.floor, it.z)
+            it.vel = Vec2::ZERO;
+            (it.pos, it.floor, it.z)
         };
-        let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
+        {
+            let c = &mut self.thieves[ti].carry;
+            if kind.two_handed() {
+                c.slot = [Some(k), None];
+                c.two = true;
+                c.sel = 0;
+            } else {
+                let s = if c.slot[c.sel].is_none() { c.sel } else { 1 - c.sel };
+                c.slot[s] = Some(k);
+                c.sel = s;
+            }
+        }
         if kind == Kind::Key {
-            self.keys += 1;
-            if self.role == Role::Thief {
-                let m = format!("Kunci ditemukan! {}/{}", self.keys, KEYS_NEEDED);
+            self.keys = self.keys_carried();
+            // gemerincing kunci terdengar tuan rumah
+            self.emit_noise_z(pos, floor, 4, 0.0, z);
+            if me == Some(ti) {
+                let m = format!("Kunci diambil (bawa {}). Bawa ke pintu depan!", self.keys_of(ti));
                 self.say(&m, 2.0);
             }
-        } else {
-            self.loot += kind.value();
-            if me == Some(ti) {
-                let m = format!("Dapat {} +{}", kind.name(), kind.value());
-                self.say(&m, 1.8);
-            }
+        } else if me == Some(ti) {
+            let m = if kind.two_handed() {
+                format!("Mengangkat {} dengan dua tangan (+{})", kind.name(), kind.value())
+            } else {
+                format!("Dapat {} +{}", kind.name(), kind.value())
+            };
+            self.say(&m, 1.8);
         }
         self.sfx_at_z(Sfx::Pickup, pos, floor, z);
         true
+    }
+
+    /// Letakkan barang di slot `s` milik pencuri `ti` ke dunia dengan fisika (jatuh, menggelinding, bisa pecah).
+    fn put_down(&mut self, ti: usize, s: usize, gently: bool) {
+        let Some(k) = self.thieves[ti].carry.slot[s] else { return };
+        let (tp, tf, yaw) = (self.thieves[ti].pos, self.thieves[ti].floor, self.thieves[ti].yaw);
+        let fwd = vec2(yaw.cos(), yaw.sin());
+        let r = self.items[k].kind.radius();
+        let mut pos = tp + fwd * 0.5;
+        let z0 = elev(tp, tf) - tf as f32 * FLOOR_H;
+        if item_blocked(&self.world, tf, pos, r, 0.0) {
+            pos = tp;
+        }
+        let surf = support(&self.world, tf, pos);
+        {
+            let it = &mut self.items[k];
+            it.taken = false;
+            it.pos = pos;
+            it.floor = tf;
+            it.z = surf + z0 + if gently { 0.22 } else { 0.9 };
+            it.vz = 0.0;
+            it.tilt = 0.0;
+            it.vel = if gently { fwd * 0.6 } else { fwd * 1.2 };
+            it.moving = true;
+            it.knock_cd = 0.4;
+        }
+        let c = &mut self.thieves[ti].carry;
+        c.slot[s] = None;
+        if c.two {
+            c.two = false;
+            c.slot = [None, None];
+        }
+    }
+
+    /// Buang barang yang sedang dipegang (tombol G / BUANG). Diletakkan pelan, jadi vas tidak langsung pecah.
+    pub fn drop_item(&mut self, ti: usize) -> bool {
+        if !self.thieves[ti].alive {
+            return false;
+        }
+        let (tx, ty) = tile_of(self.thieves[ti].pos);
+        let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
+        if is_stair(tx, ty) {
+            if me == Some(ti) {
+                self.say("Tidak bisa menaruh barang di tangga", 1.5);
+            }
+            return false;
+        }
+        let c = self.thieves[ti].carry;
+        let s = if c.two || c.slot[c.sel].is_some() {
+            if c.two { 0 } else { c.sel }
+        } else if c.slot[1 - c.sel].is_some() {
+            1 - c.sel
+        } else {
+            return false;
+        };
+        let k = c.slot[s].unwrap_or(0);
+        let (kind, pos, floor) = (self.items[k].kind, self.thieves[ti].pos, self.thieves[ti].floor);
+        self.put_down(ti, s, true);
+        if kind == Kind::Key {
+            self.keys = self.keys_carried();
+        }
+        if me == Some(ti) {
+            let m = format!("{} diletakkan", kind.name());
+            self.say(&m, 1.2);
+        }
+        let _ = (pos, floor);
+        true
+    }
+
+    /// Semua bawaan jatuh (pencuri tertembak): dilepas dari ketinggian tangan sehingga barang rapuh bisa pecah.
+    pub fn drop_all(&mut self, ti: usize) {
+        for s in 0..2 {
+            self.put_down(ti, s, false);
+        }
+        self.thieves[ti].carry = Carry::default();
+        self.keys = self.keys_carried();
+    }
+
+    /// Ganti slot yang dipegang. Tidak bisa bila kedua tangan memegang satu barang besar.
+    pub fn swap_slot(&mut self, ti: usize) -> bool {
+        let me = if self.role == Role::Thief { Some(self.view_thief()) } else { None };
+        if self.thieves[ti].carry.two {
+            if me == Some(ti) {
+                self.say("Kedua tangan penuh: tidak bisa ganti slot", 1.5);
+            }
+            return false;
+        }
+        let c = &mut self.thieves[ti].carry;
+        c.sel = 1 - c.sel;
+        true
+    }
+
+    /// Kunci yang dipakai membuka gembok: hilang dari tangan pencuri `ti`.
+    pub fn consume_key(&mut self, ti: usize) -> bool {
+        for s in 0..2 {
+            if let Some(k) = self.thieves[ti].carry.slot[s] {
+                if self.items[k].kind == Kind::Key {
+                    self.items[k].used = true;
+                    self.thieves[ti].carry.slot[s] = None;
+                    self.keys = self.keys_carried();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Barang apa yang mau diambil bot? Kunci diutamakan; harta hanya bila kunci sudah semua ditemukan / pintu terbuka.
+    pub fn bot_wants(&self, ti: usize, kind: Kind) -> bool {
+        if !self.can_take_kind(ti, kind) {
+            return false;
+        }
+        if kind == Kind::Key {
+            return self.locks_open < KEYS_NEEDED;
+        }
+        if self.keys_of(ti) > 0 && self.locks_open < KEYS_NEEDED {
+            return false;
+        }
+        self.locks_open >= KEYS_NEEDED || self.keys_on_map() == 0
     }
 
     /// Bot mengambil barang yang sedang diincarnya setelah berdiri dekat sebentar.
@@ -905,7 +1122,11 @@ impl Game {
             if self.thieves[ti].human || !self.thieves[ti].alive {
                 continue;
             }
-            if self.take_target(ti).is_some() {
+            let wanted = match self.take_target(ti) {
+                Some(k) => self.bot_wants(ti, self.items[k].kind),
+                None => false,
+            };
+            if wanted {
                 self.thieves[ti].grab_t += dt;
                 if self.thieves[ti].grab_t > 0.35 {
                     self.thieves[ti].grab_t = 0.0;

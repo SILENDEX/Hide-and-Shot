@@ -4,7 +4,7 @@
 
 use macroquad::audio::{load_sound_from_bytes, play_sound, stop_sound, PlaySoundParams, Sound};
 use macroquad::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::PI;
 
 mod audio;
@@ -28,49 +28,43 @@ const KEYS_NEEDED: usize = 5;
 const NODES: usize = FLOORS * MW * MH;
 
 // '#': dinding, '.': lantai, 'U': tangga (lantai 1, menanjak ke timur), 'D': lubang tangga (lantai 2),
-// 'X': pintu utama, 'T': meja
+// 'X': pintu utama, 'T': meja. Celah di baris 5 dan 8 adalah pintu kamar (lihat DOOR_TILES);
+// celah lain di dinding tegak (mis. 5,3) adalah lengkung terbuka antar ruangan.
+// Lantai 1: dapur | ruang makan | ruang tamu | ruang kerja / lorong / ruang tangga | kamar mandi | ruang keluarga | ruang depan.
 const MAP0: [&str; MH] = [
     "######################",
-    "#.........#..........#",
-    "#.........#..........#",
-    "#.........#..........#",
-    "#....................#",
-    "####.#####.####.######",
-    "#........#...#.......#",
-    "#........#...#.......#",
-    "#....................#",
-    "####.#######.####.####",
-    "#.........#...#......#",
-    "#.........#...#......#",
-    "#.UUU.....#...#......X",
+    "#....#.....#.....#...#",
+    "#....#.....#.....#...#",
+    "#................#...#",
+    "#....#.....#.....#...#",
+    "###.####.#####.####.##",
+    "#......#.............#",
+    "#.............#......#",
+    "#####.###.###.#####.##",
+    "#......#...#....#....#",
+    "#......#...#....#....#",
+    "#......#...#.........#",
+    "#.UUU..#...#....#....X",
     "######################",
 ];
+// Lantai 2: kamar utama + kamar mandi dalam | kamar anak | kamar tamu / lorong / ruang santai | ruang kerja | kamar tidur | ruang baca.
 const MAP1: [&str; MH] = [
     "######################",
-    "#.....#.......#......#",
-    "#.....#.......#......#",
-    "#.....#.......#......#",
-    "#....................#",
-    "####.#####.####.######",
-    "#........#...#.......#",
-    "#........#...#.......#",
-    "#....................#",
-    "####.#######.####.####",
-    "#.........#...#......#",
-    "#.........#...#......#",
-    "#.DDD.....#...#......#",
+    "#......#...#.....#...#",
+    "#......#...#.....#...#",
+    "#..........#.....#...#",
+    "#......#...#.....#...#",
+    "###.####.#####.####.##",
+    "#......#.............#",
+    "#.............#......#",
+    "#####.###.###.#####.##",
+    "#......#...#....#....#",
+    "#......#...#....#....#",
+    "#......#...#.........#",
+    "#.DDD..#...#....#....#",
     "######################",
 ];
-const TABLES: [(usize, usize, usize); 8] = [
-    (0, 3, 2),
-    (0, 15, 2),
-    (0, 11, 7),
-    (0, 7, 11),
-    (1, 3, 2),
-    (1, 17, 2),
-    (1, 12, 7),
-    (1, 7, 11),
-];
+const TABLES: [(usize, usize, usize); 5] = [(0, 3, 3), (0, 8, 2), (0, 14, 2), (0, 14, 11), (1, 19, 11)];
 
 // ---------------------------------------------------------------- dunia
 
@@ -139,8 +133,12 @@ impl World {
         let mut furn = Vec::new();
         for f in house::furniture() {
             let (x, y) = (f.tx as usize, f.ty as usize);
-            if t[f.floor][y][x] == b'.' {
-                t[f.floor][y][x] = f.kind.tile_char();
+            // beberapa perabot boleh berbagi satu petak (meja tulis + kursi)
+            let c = t[f.floor][y][x];
+            if c == b'.' || is_furn_char(c) {
+                if c == b'.' {
+                    t[f.floor][y][x] = f.kind.tile_char();
+                }
                 furn.push(f);
             }
         }
@@ -401,6 +399,8 @@ struct Thief {
     anim: f32,
     gait: f32,
     dead_t: f32,
+    /// barang yang dibawa (dua tangan)
+    carry: Carry,
 }
 struct Host {
     pos: Vec2,
@@ -433,6 +433,9 @@ struct Input {
     feel: bool,
     back: bool,
     interact: bool,
+    /// buang barang yang dipegang / ganti tangan (pencuri)
+    drop: bool,
+    swap: bool,
 }
 
 fn thief_color(i: usize) -> Color {
@@ -481,6 +484,8 @@ struct Game {
     /// bekas rabaan tangan tuan rumah (hanya tampilan)
     touches: Vec<HandTouch>,
     touch_cd: f32,
+    /// kotak 12 cm yang sudah punya titik rabaan (agar titik tidak menumpuk)
+    touch_set: HashSet<(i32, i32, i32)>,
 }
 
 impl Game {
@@ -488,16 +493,19 @@ impl Game {
         let world = World::new();
         let n = n.clamp(1, 10);
         // barang diletakkan di permukaan: meja, kasur, dudukan sofa, papan rak (tidak di lantai)
-        let mut slots: Vec<(usize, Vec2, f32)> = Vec::new();
+        // (lantai, posisi, tinggi permukaan, cocok untuk menyembunyikan kunci)
+        let mut slots: Vec<(usize, Vec2, f32, bool)> = Vec::new();
         for &(f, tx, ty) in TABLES.iter() {
             if world.at(f, tx as i32, ty as i32) == b'T' {
-                slots.push((f, tile_center(tx as i32, ty as i32), TABLE_H));
+                slots.push((f, tile_center(tx as i32, ty as i32), TABLE_H, false));
             }
         }
         for fu in &world.furn {
             let Some(sz) = fu.kind.surface() else { continue };
+            if fu.has_tv() {
+                continue;
+            }
             let c = fu.center();
-            let (w, _, _) = fu.kind.dims();
             let back = vec2(fu.back.0 as f32, fu.back.1 as f32);
             let along = vec2(back.y.abs(), back.x.abs());
             let front = match fu.kind {
@@ -505,17 +513,15 @@ impl Game {
                 FKind::Shelf => 0.05,
                 _ => 0.0,
             };
-            let offs: &[f32] = if fu.kind == FKind::Shelf { &[-0.55, 0.0, 0.55] } else { &[-0.4, 0.4] };
-            for &o in offs {
-                let _ = w;
-                slots.push((fu.floor, c + along * o - back * front, sz));
+            for &o in fu.kind.slots() {
+                slots.push((fu.floor, c + along * o - back * front, sz, fu.kind.hides_key()));
             }
         }
-        slots.retain(|&(f, p, _)| {
+        slots.retain(|&(f, p, _, _)| {
             if f == 0 {
                 p.distance(tile_center(20, 12)) >= 12.0
             } else {
-                p.distance(tile_center(10, 2)) >= 6.0
+                p.distance(tile_center(10, 6)) >= 6.0
             }
         });
         for i in (1..slots.len()).rev() {
@@ -523,10 +529,16 @@ impl Game {
             slots.swap(i, j);
         }
         let mut items = Vec::new();
+        // kunci disembunyikan di laci / meja kerja / rak, tiga di lantai atas, jauh dari pintu depan
         for k in 0..KEYS_NEEDED {
-            let fl = k % 2;
-            let idx = slots.iter().position(|t| t.0 == fl).unwrap();
-            let (f, p, z) = slots.remove(idx);
+            let fl = if k % 2 == 0 { 1 } else { 0 };
+            let idx = slots
+                .iter()
+                .position(|t| t.0 == fl && t.3)
+                .or_else(|| slots.iter().position(|t| t.3))
+                .or_else(|| slots.iter().position(|t| t.0 == fl))
+                .unwrap_or(0);
+            let (f, p, z, _) = slots.remove(idx);
             let yaw = rand::gen_range(0.0f32, 2.0 * PI);
             items.push(Item::new(Kind::Key, p, f, z, yaw));
         }
@@ -534,7 +546,7 @@ impl Game {
             let yaw = rand::gen_range(0.0f32, 2.0 * PI);
             let fl = k % 2;
             let idx = slots.iter().position(|t| t.0 == fl).unwrap_or(0);
-            let (f, p, z) = slots.remove(idx);
+            let (f, p, z, _) = slots.remove(idx);
             items.push(Item::new(kind, p, f, z, yaw));
         }
         let frames = place_frames(&world);
@@ -574,10 +586,11 @@ impl Game {
                 anim: 0.0,
                 gait: 0.0,
                 dead_t: 0.0,
+                carry: Carry::default(),
             });
         }
         let host = Host {
-            pos: tile_center(10, 2),
+            pos: tile_center(10, 6),
             floor: 1,
             yaw: rand::gen_range(0.0f32, 2.0 * PI),
             shells: 2,
@@ -628,6 +641,7 @@ impl Game {
             lock_snd: 0.0,
             touches: Vec::new(),
             touch_cd: 0.0,
+            touch_set: HashSet::new(),
         }
     }
 
@@ -733,6 +747,8 @@ impl Game {
         self.update_props(dt);
         self.update_pickups(dt);
         self.update_lock(dt);
+        self.loot = self.carried_loot();
+        self.keys = self.keys_carried();
         if self.role == Role::Host {
             self.update_touch(dt);
         }
@@ -812,7 +828,8 @@ impl Game {
             self.start_reload();
         }
         let mut killed = 0;
-        for t in self.thieves.iter_mut() {
+        let mut dead: Vec<usize> = Vec::new();
+        for (ti, t) in self.thieves.iter_mut().enumerate() {
             if !t.alive || (elev(t.pos, t.floor) - hz).abs() > 1.8 {
                 continue;
             }
@@ -832,7 +849,12 @@ impl Game {
             if t.hp <= 0.0 {
                 t.alive = false;
                 killed += 1;
+                dead.push(ti);
             }
+        }
+        // bawaan pencuri yang tertembak jatuh ke lantai (barang rapuh bisa pecah)
+        for ti in dead {
+            self.drop_all(ti);
         }
         self.shoot_props(origin, dir, hz);
         self.shoot_lamps(origin, dir, hz);
@@ -1019,48 +1041,47 @@ impl Game {
         if self.thieves[i].goal_t <= 0.0 {
             self.thieves[i].goal_t = 0.7;
             let bias = self.thieves[i].bias;
-            let keys_done = self.keys >= KEYS_NEEDED;
             let door_open = self.locks_open >= KEYS_NEEDED;
-            let mut best: Option<(f32, usize, i32, i32, Vec2)> = None;
+            let has_key = self.keys_of(i) > 0;
+            // tangan penuh harta padahal kunci masih tercecer: taruh dulu hartanya
+            if !door_open && self.keys_on_map() > 0 && !has_key && !self.can_take_kind(i, Kind::Key) {
+                self.drop_item(i);
+            }
+            let mut best: Option<(f32, usize, i32, i32, Vec2, bool)> = None;
             for (k, it) in self.items.iter().enumerate() {
-                if it.taken || it.broken {
+                if it.taken || it.broken || it.used {
+                    continue;
+                }
+                if !self.bot_wants(i, it.kind) {
                     continue;
                 }
                 let floor_pen = if it.floor != fl { 10.0 } else { 0.0 };
                 let jitter = ((bias * 7 + k * 13) % 6) as f32;
                 let mut s = (it.pos - pos).length() + floor_pen + jitter;
-                if it.kind == Kind::Key {
-                    if !keys_done {
-                        s *= 0.6;
-                    }
-                } else if door_open {
-                    if s > 14.0 {
-                        continue;
-                    }
-                } else if keys_done {
-                    // semua kunci sudah ada: langsung ke pintu untuk membuka gembok
-                    if s > 6.0 {
-                        continue;
-                    }
-                } else {
-                    s *= 1.3;
+                let is_key = it.kind == Kind::Key;
+                if is_key {
+                    s *= 0.6;
+                } else if s > if door_open { 14.0 } else { 6.0 } {
+                    continue;
                 }
                 s -= it.kind.value() as f32 * 0.0012;
                 let (x, y) = tile_of(it.pos);
                 if best.map_or(true, |b| s < b.0) {
-                    best = Some((s, it.floor, x, y, it.pos));
+                    best = Some((s, it.floor, x, y, it.pos, is_key));
                 }
             }
+            // membawa kunci: antar ke pintu kecuali masih ada kunci dekat dan tangan masih kosong
+            let deliver = !door_open && has_key && best.map_or(true, |b| !b.5 || b.0 > 12.0);
             let (gf, gx, gy, gp) = match best {
-                Some((_, f, x, y, p)) => (f, x, y, p),
-                None => (0usize, 20, 12, tile_center(21, 12)),
+                Some((_, f, x, y, p, _)) if !deliver => (f, x, y, p),
+                _ => (0usize, 20, 12, tile_center(20, 12)),
             };
             self.thieves[i].target = gp;
             self.thieves[i].target_floor = gf;
             self.thieves[i].field = dist_field(&self.world, gf, gx, gy);
         }
         // di depan pintu dengan kunci di tangan: diam dan buka gembok satu per satu
-        if self.locks_open < KEYS_NEEDED && self.keys_in_hand() > 0 && self.near_door(pos, fl) {
+        if self.locks_open < KEYS_NEEDED && self.keys_of(i) > 0 && self.near_door(pos, fl) {
             return (Vec2::ZERO, false);
         }
         let run = self.host.floor == fl && (self.host.pos - pos).length() < 9.0;
@@ -1126,6 +1147,12 @@ impl Game {
             if inp.fire {
                 self.take_item(i);
             }
+            if inp.drop {
+                self.drop_item(i);
+            }
+            if inp.swap {
+                self.swap_slot(i);
+            }
             if inp.interact {
                 let (p, f) = (self.thieves[i].pos, self.thieves[i].floor);
                 self.use_door(p, f, yaw);
@@ -1141,7 +1168,9 @@ impl Game {
             dir = d;
             run = r;
         }
-        let sp = if run { 4.4 } else { 2.3 };
+        // kedua tangan memegang barang besar: tidak bisa berlari; makin berat makin lambat
+        let run = run && !self.thieves[i].carry.two;
+        let sp = (if run { 4.4 } else { 2.3 }) * self.carry_speed(i);
         let world = &self.world;
         let t = &mut self.thieves[i];
         let z = elev(t.pos, t.floor);
@@ -1187,7 +1216,7 @@ impl Game {
         if self.role == Role::Thief && self.msg_t <= 0.0 {
             let t = &self.thieves[self.view_thief()];
             if t.alive && t.floor == 0 && (t.pos - dc).length() < 2.6 && self.locks_open < KEYS_NEEDED {
-                let m = if self.keys_in_hand() > 0 {
+                let m = if self.keys_of(self.view_thief()) > 0 {
                     "Tahan E / tombol KUNCI untuk membuka gembok".to_string()
                 } else {
                     format!("Gembok {}/{} terbuka. Cari kunci lagi!", self.locks_open, KEYS_NEEDED)
@@ -1227,7 +1256,8 @@ impl Game {
         clear_background(if host_view {
             Color::new(0.0, 0.0, 0.015, 1.0)
         } else {
-            Color::new(0.02, 0.02, 0.04, 1.0)
+            // langit malam
+            Color::new(0.025, 0.04, 0.10, 1.0)
         });
         set_camera(&Camera3D {
             position: cam_pos,
@@ -1305,6 +1335,8 @@ impl Game {
         let tx = tex::textures();
         let tp = tx.as_ref().map(|t| &t.plaster);
         let tg_ = tx.as_ref().map(|t| &t.grain);
+        // pemandangan luar (langit, bulan, pohon) terlihat lewat jendela
+        self.draw_exterior(cam);
         for &vf in &floors {
             let base = vf as f32 * FLOOR_H;
             let rr = if vf == cur_f { 7 } else { 5 };
@@ -1323,10 +1355,33 @@ impl Game {
                             let fg = self.wall_fog(vf, ctr, 1.5, cam);
                             let p = vec3(ctr.x, base + WALL_H / 2.0, ctr.y);
                             let s = vec3(TILE, WALL_H, TILE);
-                            // warna cat berbeda tiap area rumah
-                            let tint = [(0.92, 0.84, 0.7), (0.78, 0.86, 0.8), (0.8, 0.82, 0.92), (0.93, 0.78, 0.76)]
-                                [((x / 7 + y / 5 + vf as i32) % 4) as usize];
-                            draw_cube(p, s, tp, shade(Color::new(tint.0, tint.1, tint.2, 1.0), fg));
+                            // ruangan di sisi yang menghadap kamera menentukan warna dinding
+                            let mut nearest: Option<(f32, i32, i32)> = None;
+                            for (ddx, ddy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                let (nx, ny) = (x + ddx, y + ddy);
+                                if nx < 0 || ny < 0 || nx >= MW as i32 || ny >= MH as i32 {
+                                    continue;
+                                }
+                                if matches!(self.world.at(vf, nx, ny), b'#' | b'X') {
+                                    continue;
+                                }
+                                let d = (tile_center(nx, ny) - vec2(cam.x, cam.z)).length();
+                                if nearest.map_or(true, |b| d < b.0) {
+                                    nearest = Some((d, nx, ny));
+                                }
+                            }
+                            let st = match nearest {
+                                Some((_, nx, ny)) => style_at(vf, nx, ny),
+                                None => style_at(vf, x, y),
+                            };
+                            if is_window(vf, x, y) {
+                                self.draw_window(vf, x, y, fg, &st, tp);
+                            } else {
+                                draw_cube(p, s, tp, shade(st.wall, fg));
+                                if dx.abs() <= 4 && dy.abs() <= 4 {
+                                    self.draw_wall_trim(vf, x, y, fg, tx.as_ref());
+                                }
+                            }
                         }
                         b'X' => {
                             let fg = self.wall_fog(vf, ctr, 1.5, cam);
@@ -1344,19 +1399,16 @@ impl Game {
                         }
                         _ => {
                             // lantai dan langit-langit (tidak digambar di atas lubang tangga)
-                            let fc = if (x + y) % 2 == 0 {
-                                Color::new(0.38, 0.29, 0.22, 1.0)
-                            } else {
-                                Color::new(0.33, 0.25, 0.19, 1.0)
-                            };
+                            let st = style_at(vf, x, y);
+                            let fc = if (x + y) % 2 == 0 { st.floor_a } else { st.floor_b };
                             if !hole {
                                 let fg = self.fog_at(vec3(ctr.x, base + 0.02, ctr.y), vf, ctr, cam);
-                                draw_cube(
-                                    vec3(ctr.x, base - 0.05, ctr.y),
-                                    vec3(TILE, 0.1, TILE),
-                                    tx.as_ref().map(|t| &t.planks[((x * 7 + y * 13) % 3) as usize]),
-                                    shade(fc, fg),
-                                );
+                                let ftex = if st.tiled {
+                                    tx.as_ref().map(|t| &t.tiles)
+                                } else {
+                                    tx.as_ref().map(|t| &t.planks[((x * 7 + y * 13) % 3) as usize])
+                                };
+                                draw_cube(vec3(ctr.x, base - 0.05, ctr.y), vec3(TILE, 0.1, TILE), ftex, shade(fc, fg));
                             }
                             if !hole || vf == 1 {
                                 let cg = self.fog_at(vec3(ctr.x, base + WALL_H - 0.05, ctr.y), vf, ctr, cam);
@@ -1364,7 +1416,7 @@ impl Game {
                                     vec3(ctr.x, base + WALL_H + 0.06, ctr.y),
                                     vec3(TILE, 0.1, TILE),
                                     tp,
-                                    shade(Color::new(0.74, 0.72, 0.66, 1.0), cg),
+                                    shade(Color::new(0.80, 0.78, 0.74, 1.0), cg),
                                 );
                             }
                             if c == b'P' {
@@ -1377,15 +1429,18 @@ impl Game {
                                 let tg = self.fog_at(vec3(ctr.x, base + TABLE_H, ctr.y), vf, ctr, cam);
                                 let p = vec3(ctr.x, base + TABLE_H / 2.0, ctr.y);
                                 let s = vec3(1.5, TABLE_H, 1.5);
-                                draw_cube(p, s, tg_, shade(Color::new(0.55, 0.34, 0.17, 1.0), tg));
+                                draw_cube(p, s, tg_, shade(Color::new(0.40, 0.28, 0.18, 1.0), tg));
                             }
                         }
                     }
                 }
             }
         }
+        for &vf in &floors {
+            self.draw_rugs(vf, cam);
+        }
         // tangga (fisik) selalu digambar satu kali
-        self.draw_stairs(cam, false, Color::new(0.75, 0.5, 0.25, 1.0));
+        self.draw_stairs(cam, false, Color::new(0.52, 0.38, 0.27, 1.0));
         let near = |p: Vec2| ((p.x - cam.x).powi(2) + (p.y - cam.z).powi(2)).sqrt();
         // lampu gantung
         for l in &self.lamps {
@@ -1562,6 +1617,19 @@ impl Game {
                 let hand = p(sg * 0.22 + bx, -0.25 + by + pl.cos() * 0.03 * g, 0.5 + sw);
                 limb(p(sg * 0.38, -0.45, 0.0), hand, 0.04, sleeve, true);
                 obox(hand, right * 0.035, upc * 0.03, front * 0.05, glove, true);
+            }
+            // barang yang dibawa: satu per tangan, barang besar di depan dada dengan dua tangan
+            for sl in 0..2usize {
+                let Some(k) = t.carry.slot[sl] else { continue };
+                let kind = self.items[k].kind;
+                let (x, y, z) = if t.carry.two {
+                    (0.0, -0.22, 0.62)
+                } else {
+                    (if sl == 0 { -0.2 } else { 0.2 }, -0.17 + if t.carry.sel == sl { 0.06 } else { 0.0 }, 0.58)
+                };
+                let pos = p(x + bx, y + by, z);
+                let held = Item::new(kind, vec2(pos.x, pos.z), 0, pos.y, t.yaw);
+                draw_item(&held, 2.0);
             }
         }
     }
@@ -1760,8 +1828,8 @@ impl Game {
         } else {
             draw_text(
                 &format!(
-                    "KUNCI {}/{}   GEMBOK {}/{}   HARTA {}   LANTAI {}",
-                    self.keys, KEYS_NEEDED, self.locks_open, KEYS_NEEDED, self.loot, vf + 1
+                    "GEMBOK {}/{}   KUNCI DIBAWA {}   HARTA {}   LANTAI {}",
+                    self.locks_open, KEYS_NEEDED, self.keys, self.loot, vf + 1
                 ),
                 12.0,
                 fs + 4.0,
@@ -1769,6 +1837,24 @@ impl Game {
                 GOLD,
             );
             let vt = &self.thieves[self.view_thief()];
+            // dua tangan = dua slot; barang besar memenuhi keduanya
+            let (sw, sh) = (w * 0.15, h * 0.09);
+            let (x0, y0) = (w / 2.0 - sw - 6.0, h - sh - h * 0.05);
+            for sl in 0..2usize {
+                let x = x0 + sl as f32 * (sw + 12.0);
+                let active = vt.carry.sel == sl || vt.carry.two;
+                draw_rectangle(x, y0, sw, sh, Color::new(0.0, 0.0, 0.0, 0.55));
+                draw_rectangle_lines(x, y0, sw, sh, 3.0, if active { GOLD } else { GRAY });
+                let label = match vt.carry.slot[sl] {
+                    Some(k) => self.items[k].kind.name().to_string(),
+                    None if vt.carry.two => "(dua tangan)".to_string(),
+                    None => "kosong".to_string(),
+                };
+                text_c(&label, x + sw / 2.0, y0 + sh * 0.62, fs * 0.8, WHITE);
+            }
+            if !mobile {
+                text_c("[G] buang   [Q] ganti tangan   [F] pintu", w / 2.0, y0 - 8.0, fs * 0.65, LIGHTGRAY);
+            }
             if self.lock_prog > 0.0 {
                 // kemajuan membuka satu gembok
                 let (bw, bh) = (w * 0.3, h * 0.025);
@@ -2171,6 +2257,8 @@ fn buttons_for(role: Role, w: f32, h: f32) -> Vec<(Rect, &'static str, u8)> {
             v.push((Rect::new(w - s * 3.0, h - s * 1.3, s, s), "BUKA", 2));
             v.push((Rect::new(w - s * 4.1, h - s * 1.3, s, s), "PINTU", 5));
             v.push((Rect::new(w - s * 3.0, h - s * 2.5, s, s), "AMBIL", 0));
+            v.push((Rect::new(w - s * 4.1, h - s * 2.5, s, s), "BUANG", 6));
+            v.push((Rect::new(w - s * 5.2, h - s * 1.3, s, s), "GANTI", 7));
         }
     }
     v
@@ -2191,6 +2279,8 @@ fn draw_touch_ui(role: Role, ts: &Touchy) {
             2 => ICON_HAND,
             3 => ICON_RUN,
             5 => ICON_DOOR,
+            6 => ICON_MINUS,
+            7 => ICON_RELOAD,
             _ => ICON_MENU,
         };
         draw_icon(ic, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h) * 0.8, WHITE);
@@ -2244,6 +2334,8 @@ fn read_pc(last: &mut Vec2) -> Input {
         feel: is_key_down(KeyCode::E) || is_mouse_button_down(MouseButton::Right),
         back: is_key_pressed(KeyCode::Escape),
         interact: is_key_pressed(KeyCode::F),
+        drop: is_key_pressed(KeyCode::G),
+        swap: is_key_pressed(KeyCode::Q),
     }
 }
 
@@ -2283,6 +2375,8 @@ fn read_touch_from(role: Role, ts: &mut Touchy, list: &[Touch], w: f32, h: f32) 
                     1 => inp.reload = true,
                     4 => inp.back = true,
                     5 => inp.interact = true,
+                    6 => inp.drop = true,
+                    7 => inp.swap = true,
                     _ => {}
                 }
             } else if !ended && p.x < w * 0.45 && ts.joy_id.is_none() {

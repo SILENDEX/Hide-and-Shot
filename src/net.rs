@@ -98,6 +98,8 @@ struct Peer {
     fire: u8,
     reload: u8,
     usec: u8,
+    dropc: u8,
+    swapc: u8,
 }
 
 #[derive(PartialEq)]
@@ -127,6 +129,8 @@ pub struct Lan {
     fire: u8,
     reload: u8,
     usec: u8,
+    dropc: u8,
+    swapc: u8,
     status: String,
 }
 
@@ -152,6 +156,8 @@ impl Lan {
             fire: 0,
             reload: 0,
             usec: 0,
+            dropc: 0,
+            swapc: 0,
             status: String::new(),
         }
     }
@@ -189,6 +195,8 @@ impl Lan {
                         fire: 0,
                         reload: 0,
                         usec: 0,
+                        dropc: 0,
+                        swapc: 0,
                     });
                 }
             }
@@ -213,6 +221,11 @@ impl Lan {
                 p.reload = reload;
                 p.inp.interact |= usec != p.usec;
                 p.usec = usec;
+                let (dropc, swapc) = (r.u8(), r.u8());
+                p.inp.drop |= dropc != p.dropc;
+                p.inp.swap |= swapc != p.swapc;
+                p.dropc = dropc;
+                p.swapc = swapc;
             } else if kind == b'J' && self.screen == Screen::Lobby {
                 let mut b = packet(b'W');
                 b.push(p.pid as u8);
@@ -358,6 +371,8 @@ impl Lan {
         self.fire = self.fire.wrapping_add(inp.fire as u8);
         self.reload = self.reload.wrapping_add(inp.reload as u8);
         self.usec = self.usec.wrapping_add(inp.interact as u8);
+        self.dropc = self.dropc.wrapping_add(inp.drop as u8);
+        self.swapc = self.swapc.wrapping_add(inp.swap as u8);
         g.msg_t -= dt;
         g.time += dt;
         g.tick_fx(dt);
@@ -377,7 +392,7 @@ impl Lan {
         }
         let mut b = packet(b'I');
         pf(&mut b, &[self.yaw, inp.mv.x, inp.mv.y, g.pitch]);
-        b.extend_from_slice(&[inp.run as u8 | (inp.feel as u8) << 1, self.fire, self.reload, self.usec]);
+        b.extend_from_slice(&[inp.run as u8 | (inp.feel as u8) << 1, self.fire, self.reload, self.usec, self.dropc, self.swapc]);
         if let (Some(s), Some(a)) = (self.sock.as_ref(), self.addr) {
             let _ = s.send_to(&b, a);
         }
@@ -493,6 +508,9 @@ impl Game {
         for t in &self.thieves {
             pf(b, &[t.pos.x, t.pos.y, t.yaw, t.anim, t.gait]);
             b.extend_from_slice(&[t.floor as u8, t.alive as u8 | (t.moving as u8) << 1 | (t.running as u8) << 2]);
+            // bawaan: indeks barang + 1 (0 = kosong) untuk tiap tangan, lalu slot aktif dan penanda dua tangan
+            let sl = |k: Option<usize>| k.map_or(0u8, |v| v as u8 + 1);
+            b.extend_from_slice(&[sl(t.carry.slot[0]), sl(t.carry.slot[1]), t.carry.sel as u8 | (t.carry.two as u8) << 1]);
         }
         for it in &self.items {
             b.extend_from_slice(&q16(it.pos.x, MAP_W).to_le_bytes());
@@ -500,7 +518,7 @@ impl Game {
             b.extend_from_slice(&q16(it.z, 6.5).to_le_bytes());
             b.push((it.yaw.rem_euclid(2.0 * PI) / (2.0 * PI) * 255.0) as u8);
             b.push((it.tilt / 1.6 * 255.0).clamp(0.0, 255.0) as u8);
-            b.push(it.taken as u8 | (it.broken as u8) << 1 | (it.moving as u8) << 2);
+            b.push(it.taken as u8 | (it.broken as u8) << 1 | (it.moving as u8) << 2 | (it.used as u8) << 3);
         }
         for fr in &self.frames {
             b.push(!fr.hanging() as u8);
@@ -568,6 +586,9 @@ impl Game {
             t.alive = f & 1 != 0;
             t.moving = f & 2 != 0;
             t.running = f & 4 != 0;
+            let (a, bb, fl) = (r.u8(), r.u8(), r.u8());
+            let un = |v: u8| if v == 0 { None } else { Some(v as usize - 1) };
+            t.carry = Carry { slot: [un(a), un(bb)], sel: (fl & 1) as usize, two: fl & 2 != 0 };
         }
         let mut broke: Vec<Kind> = Vec::new();
         for it in self.items.iter_mut() {
@@ -584,6 +605,7 @@ impl Game {
             }
             it.broken = f & 2 != 0;
             it.moving = f & 4 != 0;
+            it.used = f & 8 != 0;
         }
         for k in broke {
             self.on_break(k);
@@ -652,7 +674,7 @@ impl Game {
             d.swing = if v & 2 != 0 { -1.0 } else { 1.0 };
         }
         if keys > self.keys && me > 0 {
-            self.say(&format!("Kunci ditemukan! {}/{}", keys, KEYS_NEEDED), 2.0);
+            self.say(&format!("Kunci diambil (dibawa {})", keys), 2.0);
         }
         if kills > self.kills {
             self.say("Pencuri tertembak!", 2.0);

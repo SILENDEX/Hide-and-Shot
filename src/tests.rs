@@ -127,7 +127,7 @@ fn vas_selamat_jika_hanya_terdorong_pelan_di_lantai() {
         let it = &mut g.items[idx];
         it.z = 0.0;
         it.floor = 0;
-        it.pos = tile_center(5, 4);
+        it.pos = tile_center(9, 7);
         it.knock(vec2(1.0, 0.0), 2.0, 1.3);
     }
     for _ in 0..300 {
@@ -153,12 +153,12 @@ fn emas_tidak_pecah_dan_berat() {
     assert!((it.pos - start).length() < 2.0, "emas berat tidak boleh terlempar jauh");
 }
 
-/// Letakkan barang di meja lantai 1 (petak 3,2) untuk tes tembak.
+/// Letakkan barang di meja dapur lantai 1 (petak 3,3) untuk tes tembak.
 fn put_on_table(g: &mut Game, idx: usize) {
     let it = &mut g.items[idx];
     it.floor = 0;
     it.z = TABLE_H;
-    it.pos = tile_center(3, 2);
+    it.pos = tile_center(3, 3);
     it.moving = false;
 }
 
@@ -169,7 +169,7 @@ fn vas_pecah_saat_tertembak() {
     put_on_table(&mut g, idx);
     let target = g.items[idx].pos;
     let (tx, ty) = tile_of(target);
-    // berdiri 4 m di selatan meja (ubin biasa di baris 4), menghadap vas
+    // berdiri 2 m di selatan meja (ubin biasa di baris 4), menghadap vas
     let hp = tile_center(tx, 4);
     assert!(g.world.walkable(0, tx, 4));
     g.host.floor = 0;
@@ -284,7 +284,7 @@ fn pencuri_berlari_menyenggol_barang_lantai() {
         let it = &mut g.items[idx];
         it.floor = 0;
         it.z = 0.0;
-        it.pos = tile_center(5, 4);
+        it.pos = tile_center(9, 7);
     }
     let ip = g.items[idx].pos;
     g.thieves[0].floor = g.items[idx].floor;
@@ -315,7 +315,6 @@ fn kunci_dan_harta_diambil_manual_dan_ada_di_permukaan() {
         .expect("ada sisi untuk berdiri");
     g.thieves[0].pos = ip + side;
     g.thieves[0].yaw = (-side).y.atan2((-side).x);
-    let before = g.loot;
     g.update_pickups(0.5);
     assert!(!g.items[idx].taken, "tidak boleh otomatis terambil (z={})", iz);
     // membelakangi barang: tidak bisa mengambil
@@ -324,7 +323,8 @@ fn kunci_dan_harta_diambil_manual_dan_ada_di_permukaan() {
     g.thieves[0].yaw += PI;
     assert!(g.take_item(0));
     assert!(g.items[idx].taken);
-    assert_eq!(g.loot, before + Kind::Trophy.value());
+    assert_eq!(g.carried_loot(), Kind::Trophy.value());
+    assert_eq!(g.thieves[0].carry.slot[g.thieves[0].carry.sel], Some(idx), "barang harus ada di tangan");
 }
 
 #[test]
@@ -356,8 +356,11 @@ fn barang_jatuh_dari_kasur_dan_bertumpu_di_perabot() {
 fn semua_perabot_terpasang_dan_tidak_menutup_jalan() {
     let g = quiet_game(Role::Thief, 1);
     assert_eq!(g.world.furn.len(), house::furniture().len(), "ada perabot yang jatuh di petak terisi");
-    // setiap perabot bersandar pada dinding
+    // setiap perabot bersandar pada dinding (kecuali kursi dan sofa yang menghadap TV / meja di tengah ruangan)
     for fu in &g.world.furn {
+        if matches!(fu.kind, FKind::Chair | FKind::Sofa) {
+            continue;
+        }
         let (wx, wy) = (fu.tx + fu.back.0, fu.ty + fu.back.1);
         assert_eq!(g.world.at(fu.floor, wx, wy), b'#', "{:?} tidak menempel di dinding", fu);
     }
@@ -366,8 +369,11 @@ fn semua_perabot_terpasang_dan_tidak_menutup_jalan() {
     for f in 0..FLOORS {
         for y in 0..MH as i32 {
             for x in 0..MW as i32 {
-                if g.world.at(f, x, y) == b'.' {
-                    assert!(d[nid(f, x, y)] >= 0, "petak {},{} lantai {} terputus", x, y, f + 1);
+                if g.world.at(f, x, y) == b'.' && d[nid(f, x, y)] < 0 {
+                    // hanya boleh petak mati tunggal yang terkurung perabot (celah sudut)
+                    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        assert!(g.world.at(f, x + dx, y + dy) != b'.', "petak {},{} lantai {} terputus", x, y, f + 1);
+                    }
                 }
             }
         }
@@ -393,19 +399,19 @@ fn perabot_menghalangi_badan_dan_pandangan() {
 #[test]
 fn lampu_menerangi_dan_pecah_saat_ditembak() {
     let mut g = quiet_game(Role::Host, 1);
-    let li = g.lamps.iter().position(|l| l.floor == 0).unwrap();
+    let li = g.lamps.iter().position(|l| l.floor == 0 && l.kind == 0 && tile_of(l.pos) == (5, 11)).unwrap();
     let lp = g.lamps[li].pos;
     let cam = vec3(lp.x + 1.0, 1.5, lp.y);
     let spot = vec3(lp.x, 0.02, lp.y);
     let on = g.light_at(spot, 0, lp, cam);
     assert!(on > 0.5, "di bawah lampu harus terang: {}", on);
     // tuan rumah menembak lampu: berdiri 3 m di samping, mendongak
-    let hp = lp + vec2(3.0, 0.0);
+    let hp = lp - vec2(3.0, 0.0);
     let (tx, ty) = tile_of(hp);
     assert!(g.world.walkable(0, tx, ty), "titik tembak harus ubin kosong");
     g.host.floor = 0;
     g.host.pos = hp;
-    g.host.yaw = PI;
+    g.host.yaw = 0.0;
     g.pitch = ((LAMP_Z - HOST_EYE) / 3.0).atan();
     g.host.shells = 2;
     g.host.reload_t = 0.0;
@@ -420,10 +426,19 @@ fn lampu_menerangi_dan_pecah_saat_ditembak() {
     let mut g2 = quiet_game(Role::Host, 1);
     g2.host.floor = 0;
     g2.host.pos = hp;
-    g2.host.yaw = PI;
+    g2.host.yaw = 0.0;
     g2.pitch = 0.0;
     g2.host_fire();
     assert!(g2.lamps.iter().all(|l| l.on));
+}
+
+/// Taruh kunci nomor `k` (indeks barang) di tangan pencuri `ti`.
+fn give(g: &mut Game, ti: usize, k: usize) {
+    g.items[k].taken = true;
+    let c = &mut g.thieves[ti].carry;
+    let sl = if c.slot[0].is_none() { 0 } else { 1 };
+    c.slot[sl] = Some(k);
+    c.sel = sl;
 }
 
 #[test]
@@ -433,7 +448,11 @@ fn gembok_dibuka_satu_per_satu() {
     g.thieves[0].human = true;
     g.thieves[0].floor = 0;
     g.thieves[0].pos = Game::door_spot() - vec2(1.0, 0.0);
-    g.keys = 3;
+    let keys: Vec<usize> = g.items.iter().enumerate().filter(|(_, i)| i.kind == Kind::Key).map(|(k, _)| k).collect();
+    assert_eq!(keys.len(), KEYS_NEEDED);
+    give(&mut g, 0, keys[0]);
+    give(&mut g, 0, keys[1]);
+    assert_eq!(g.keys_of(0), 2);
     // tanpa menahan tombol: tidak terjadi apa-apa
     for _ in 0..400 {
         g.update_lock(0.016);
@@ -449,18 +468,24 @@ fn gembok_dibuka_satu_per_satu() {
     assert_eq!(g.locks_open, 1, "baru satu gembok setelah ~3 detik");
     assert!(secs > LOCK_T - 0.1 && secs < LOCK_T + 0.2, "waktu = {}", secs);
     assert!(g.noises.iter().any(|n| n.kind == 4), "membuka gembok harus berbunyi");
-    // kunci habis: gembok ke-4 tidak bisa dibuka
+    assert_eq!(g.keys_of(0), 1, "satu kunci habis terpakai");
+    // kunci habis: gembok ke-3 tidak bisa dibuka
     for _ in 0..1500 {
         g.update_lock(0.016);
     }
-    assert_eq!(g.locks_open, 3);
+    assert_eq!(g.locks_open, 2);
+    assert_eq!(g.keys_of(0), 0);
+    assert!(g.items[keys[0]].used && g.items[keys[1]].used);
     // pintu belum bisa dipakai kabur
     g.thieves[0].pos = tile_center(20, 12);
     g.check_end();
     assert!(g.state == State::Playing);
-    g.keys = KEYS_NEEDED;
-    for _ in 0..1500 {
-        g.update_lock(0.016);
+    // kunci berikutnya harus dibawa lagi (maksimal dua tangan)
+    for &k in &keys[2..] {
+        give(&mut g, 0, k);
+        for _ in 0..600 {
+            g.update_lock(0.016);
+        }
     }
     assert_eq!(g.locks_open, KEYS_NEEDED);
     g.check_end();
@@ -487,17 +512,27 @@ fn raba_menyentuh_dinding_dan_perabot() {
         }
     }
     assert!(got, "tangan harus menyentuh rak");
-    g.host.feel = false;
+    // titik rabaan tidak pernah hilang, dan sapuan berulang tidak menumpuk titik di tempat yang sama
+    let n1 = g.touches.len();
+    assert!(n1 > 0);
     for _ in 0..600 {
         g.update_touch(0.016);
+        g.time += 0.016;
     }
-    assert!(g.touches.is_empty(), "bekas rabaan harus memudar");
+    let n2 = g.touches.len();
+    assert!(n2 >= n1, "titik tidak boleh hilang");
+    assert!(n2 < n1 + 120, "titik menumpuk ({} -> {})", n1, n2);
+    g.host.feel = false;
+    for _ in 0..1000 {
+        g.update_touch(0.016);
+    }
+    assert_eq!(g.touches.len(), n2, "setelah berhenti meraba titik tetap ada dan tidak bertambah");
 }
 
 #[test]
 fn pintu_menghalangi_lalu_bisa_dibuka_dan_ditutup() {
     let mut g = quiet_game(Role::Thief, 1);
-    let (dx, dy) = (4, 5);
+    let (dx, dy) = (3, 5);
     assert!(g.world.door_closed(0, dx, dy));
     assert!(g.world.tall(0, dx, dy), "pintu tertutup menghalangi pandangan");
     let a = tile_center(dx, dy - 1);
@@ -520,7 +555,7 @@ fn pintu_menghalangi_lalu_bisa_dibuka_dan_ditutup() {
     g.thieves[0].floor = 0;
     g.use_door(tile_center(dx, dy + 1), 0, -PI / 2.0);
     assert!(g.world.doors[g.world.door_idx(0, dx, dy).unwrap()].target > 0.5);
-    g.thieves[0].pos = tile_center(10, 4);
+    g.thieves[0].pos = tile_center(10, 6);
     g.use_door(tile_center(dx, dy + 1), 0, -PI / 2.0);
     for _ in 0..60 {
         g.tick_fx(0.016);
@@ -534,8 +569,8 @@ fn pintu_menghalangi_lalu_bisa_dibuka_dan_ditutup() {
 #[test]
 fn bot_membuka_pintu_sendiri() {
     let mut g = quiet_game(Role::Host, 1);
-    g.auto_open(tile_center(4, 4) + vec2(0.0, 0.7), 0);
-    assert!(g.world.doors[g.world.door_idx(0, 4, 5).unwrap()].target > 0.5);
+    g.auto_open(tile_center(3, 4) + vec2(0.0, 0.7), 0);
+    assert!(g.world.doors[g.world.door_idx(0, 3, 5).unwrap()].target > 0.5);
 }
 
 #[test]
@@ -599,7 +634,7 @@ fn sentuhan_tap_cepat_dan_jari_hilang_tetap_terbaca() {
 #[test]
 fn karakter_tidak_saling_menyatu() {
     let mut g = quiet_game(Role::Host, 3);
-    let c = tile_center(5, 4);
+    let c = tile_center(9, 6);
     g.host.floor = 0;
     g.host.pos = c;
     for i in 0..3 {
@@ -621,8 +656,8 @@ fn karakter_tidak_saling_menyatu() {
     let mut g = quiet_game(Role::Host, 1);
     g.host.floor = 0;
     g.thieves[0].floor = 0;
-    g.host.pos = tile_center(5, 4);
-    g.thieves[0].pos = tile_center(5, 4) + vec2(1.2, 0.0);
+    g.host.pos = tile_center(9, 6);
+    g.thieves[0].pos = tile_center(9, 6) + vec2(1.2, 0.0);
     g.thieves[0].human = true;
     g.host.yaw = 0.0;
     let walk = Input { mv: vec2(0.0, 1.0), ..Input::default() };
@@ -636,7 +671,7 @@ fn karakter_tidak_saling_menyatu() {
 #[test]
 fn pintu_tipis_berengsel_tidak_menghalangi_dari_jauh() {
     let mut g = quiet_game(Role::Thief, 1);
-    let (dx, dy) = (4, 5);
+    let (dx, dy) = (3, 5);
     let c = tile_center(dx, dy);
     let z = 0.0;
     // dekat pintu tertutup (di tepi petak) masih bebas; badan baru tertahan di daun pintu yang tipis
@@ -658,4 +693,86 @@ fn pintu_tipis_berengsel_tidak_menghalangi_dari_jauh() {
         let p = c + vec2(0.0, 1.0 - k as f32 * 0.1);
         assert!(!hits(&g.world, z, p, BODY_R), "celah terbuka tidak bisa dilewati di {:?}", p);
     }
+}
+
+// ---------------------------------------------------------------- inventori dua tangan
+
+#[test]
+fn hanya_dua_barang_sekaligus_dan_barang_besar_memenuhi_tangan() {
+    let mut g = quiet_game(Role::Thief, 1);
+    g.thieves[0].human = true;
+    let small: Vec<usize> = g.items.iter().enumerate().filter(|(_, i)| !i.kind.two_handed()).map(|(k, _)| k).take(3).collect();
+    let big = g.items.iter().position(|i| i.kind.two_handed()).unwrap();
+    // dua barang kecil masuk, yang ketiga ditolak
+    assert!(g.can_take_kind(0, g.items[small[0]].kind));
+    give(&mut g, 0, small[0]);
+    give(&mut g, 0, small[1]);
+    assert_eq!(g.thieves[0].carry.count(), 2);
+    assert!(!g.can_take_kind(0, g.items[small[2]].kind), "tangan penuh");
+    assert!(!g.can_take_kind(0, g.items[big].kind), "barang besar butuh dua tangan kosong");
+    // ganti slot boleh, lalu buang satu
+    let s0 = g.thieves[0].carry.sel;
+    assert!(g.swap_slot(0));
+    assert_ne!(g.thieves[0].carry.sel, s0);
+    let held = g.thieves[0].carry.slot[g.thieves[0].carry.sel].unwrap();
+    assert!(g.drop_item(0));
+    assert!(!g.items[held].taken && g.items[held].moving, "barang dibuang harus punya fisika");
+    assert_eq!(g.thieves[0].carry.count(), 1);
+    assert!(g.can_take_kind(0, g.items[small[2]].kind));
+    // barang kecil yang tersisa dibuang, baru barang besar bisa diangkat
+    assert!(!g.can_take_kind(0, g.items[big].kind));
+    assert!(g.drop_item(0) || g.swap_slot(0) && g.drop_item(0));
+    assert!(g.thieves[0].carry.is_empty());
+    assert!(g.can_take_kind(0, g.items[big].kind));
+    // barang besar: kedua tangan terkunci
+    g.items[big].taken = true;
+    g.thieves[0].carry = Carry { slot: [Some(big), None], sel: 0, two: true };
+    assert!(!g.can_take_kind(0, g.items[small[2]].kind), "tidak bisa pegang barang lain");
+    assert!(!g.swap_slot(0), "tidak bisa ganti slot");
+    assert!(g.carry_speed(0) < 0.97, "barang besar memperlambat");
+    let before = g.thieves[0].carry;
+    g.update_thief(0, 0.016, &Input { run: true, mv: vec2(0.0, 1.0), ..Default::default() });
+    assert!(!g.thieves[0].running, "membawa barang besar tidak bisa lari");
+    assert_eq!(g.thieves[0].carry, before);
+    assert!(g.drop_item(0));
+    assert!(g.thieves[0].carry.is_empty() && !g.thieves[0].carry.two);
+}
+
+#[test]
+fn bawaan_jatuh_saat_pencuri_tertembak() {
+    let mut g = quiet_game(Role::Host, 1);
+    let k = g.items.iter().position(|i| i.kind == Kind::Key).unwrap();
+    give(&mut g, 0, k);
+    g.drop_all(0);
+    assert!(!g.items[k].taken && g.thieves[0].carry.is_empty());
+}
+
+#[test]
+fn kunci_disembunyikan_di_laci_dan_rak() {
+    for seed in 0..5u64 {
+        rand::srand(seed);
+        let g = Game::new(Role::Thief, 1);
+        for it in g.items.iter().filter(|i| i.kind == Kind::Key) {
+            let ok = g.world.furn.iter().any(|f| f.floor == it.floor && f.kind.hides_key() && f.contains(it.pos, 0.9));
+            assert!(ok, "kunci di {:?} lantai {} tidak di laci / meja kerja / rak", it.pos, it.floor);
+        }
+    }
+}
+
+#[test]
+fn jendela_dan_ruangan_terdefinisi() {
+    let g = quiet_game(Role::Thief, 1);
+    for &(f, x, y) in WINDOWS.iter() {
+        assert_eq!(g.world.at(f, x, y), b'#', "jendela harus di dinding");
+        assert!(x == 0 || y == 0 || x == MW as i32 - 1 || y == MH as i32 - 1, "jendela harus di dinding luar");
+        let n = window_inward(x, y);
+        let inner = (x + n.x as i32, y + n.y as i32);
+        assert_ne!(g.world.at(f, inner.0, inner.1), b'#', "jendela {},{} menghadap dinding", x, y);
+    }
+    // dapur, kamar mandi, kamar tidur ada
+    assert!(room_at(0, 2, 2).map_or(false, |r| r.kind == RoomKind::Kitchen));
+    assert!(room_at(0, 9, 10).map_or(false, |r| r.kind == RoomKind::Bath));
+    assert!(room_at(1, 3, 2).map_or(false, |r| r.kind == RoomKind::Bedroom));
+    // dinding bagian dalam memisahkan ruangan: dari dapur tidak tembus langsung ke ruang makan
+    assert!(!los(&g.world, 0, tile_center(2, 1), tile_center(8, 1)));
 }
