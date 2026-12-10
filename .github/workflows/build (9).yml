@@ -1,0 +1,282 @@
+name: Build Hide And Shot
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Batalkan build lama di cabang yang sama bila ada push baru
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # Tes logika + cek kompilasi cepat. Tidak memblokir build lain, tapi hasilnya
+  # terlihat di tab Actions. Jika ada error kompilasi, pesan lengkapnya ada di sini.
+  tes:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan source
+        shell: bash
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z"; done
+          fi
+          if [ ! -f Cargo.toml ]; then
+            f=$(find . -mindepth 2 -name Cargo.toml -not -path './target/*' | head -n 1)
+            [ -n "$f" ] && cp -R "$(dirname "$f")"/. .
+          fi
+          if [ ! -f Cargo.toml ] || [ ! -f src/main.rs ]; then
+            echo "Cargo.toml / src/main.rs tidak ditemukan. Isi repo:"
+            ls -laR . | grep -v '.git/' | head -n 50
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tes
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libx11-dev libxi-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev
+      - name: Cek kompilasi
+        run: cargo check --all-targets
+      - name: Tes logika
+        run: cargo test -- --test-threads=1
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, target: x86_64-unknown-linux-gnu }
+          - { arch: x86, target: i686-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan source
+        shell: bash
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z"; done
+          fi
+          if [ ! -f Cargo.toml ]; then
+            f=$(find . -mindepth 2 -name Cargo.toml -not -path './target/*' | head -n 1)
+            [ -n "$f" ] && cp -R "$(dirname "$f")"/. .
+          fi
+          if [ ! -f Cargo.toml ] || [ ! -f src/main.rs ]; then
+            echo "Cargo.toml / src/main.rs tidak ditemukan. Isi repo:"
+            ls -laR . | grep -v '.git/' | head -n 50
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install dependencies
+        run: |
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            sudo dpkg --add-architecture i386
+            # sumber pihak ketiga tidak punya indeks i386: batasi ke amd64 supaya update tidak gagal
+            sudo sed -i -E 's/^deb (https?:\/\/(azure\.)?archive\.ubuntu\.com|https?:\/\/security\.ubuntu\.com)/deb [arch=amd64,i386] \1/' /etc/apt/sources.list 2>/dev/null || true
+            for f in /etc/apt/sources.list.d/*.list; do
+              [ -f "$f" ] && sudo sed -i -E 's/^deb (https?:)/deb [arch=amd64] \1/' "$f" || true
+            done
+            sudo apt-get update || sudo apt-get update
+            sudo apt-get install -y gcc-multilib pkg-config libasound2-dev:i386
+            echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
+            echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+          else
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libasound2-dev libx11-dev libxi-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev
+          fi
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p HideAndShot-linux
+          cp target/${{ matrix.target }}/release/hide_and_shot HideAndShot-linux/
+          cp README.md HideAndShot-linux/ || true
+          tar -czf HideAndShot-linux-${{ matrix.arch }}.tar.gz HideAndShot-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HideAndShot-linux-${{ matrix.arch }}
+          path: HideAndShot-linux-${{ matrix.arch }}.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, target: x86_64-pc-windows-msvc }
+          - { arch: x86, target: i686-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan source
+        shell: bash
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z"; done
+          fi
+          if [ ! -f Cargo.toml ]; then
+            f=$(find . -mindepth 2 -name Cargo.toml -not -path './target/*' | head -n 1)
+            [ -n "$f" ] && cp -R "$(dirname "$f")"/. .
+          fi
+          if [ ! -f Cargo.toml ] || [ ! -f src/main.rs ]; then
+            echo "Cargo.toml / src/main.rs tidak ditemukan. Isi repo:"
+            ls -laR . | grep -v '.git/' | head -n 50
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force HideAndShot-windows | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/hide_and_shot.exe HideAndShot-windows/HideAndShot.exe
+          if (Test-Path README.md) { Copy-Item README.md HideAndShot-windows/ }
+          Compress-Archive -Path HideAndShot-windows -DestinationPath HideAndShot-windows-${{ matrix.arch }}.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HideAndShot-windows-${{ matrix.arch }}
+          path: HideAndShot-windows-${{ matrix.arch }}.zip
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan source
+        shell: bash
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z"; done
+          fi
+          if [ ! -f Cargo.toml ]; then
+            f=$(find . -mindepth 2 -name Cargo.toml -not -path './target/*' | head -n 1)
+            [ -n "$f" ] && cp -R "$(dirname "$f")"/. .
+          fi
+          if [ ! -f Cargo.toml ] || [ ! -f src/main.rs ]; then
+            echo "Cargo.toml / src/main.rs tidak ditemukan. Isi repo:"
+            ls -laR . | grep -v '.git/' | head -n 50
+            exit 1
+          fi
+      - name: Buat keystore (untuk tanda tangan APK release)
+        run: |
+          keytool -genkey -v -keystore release.keystore -storepass android -keypass android \
+            -alias androidkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=HideAndShot, O=Game, C=ID"
+      - name: Sesuaikan versi SDK dengan image Docker
+        run: |
+          docker pull notfl3/cargo-apk
+          VER=$(docker run --rm notfl3/cargo-apk ls /opt/android-sdk-linux/platforms \
+            | grep -E '^android-[0-9]+$' | cut -d- -f2 | sort -n | tail -n 1)
+          test -n "$VER" || { echo "Tidak ada platform Android di image"; exit 1; }
+          echo "Compile SDK: $VER"
+          sed -i "s/^android_version = .*/android_version = $VER/" Cargo.toml
+          # kata terakhir nama paket HARUS sama dengan nama library (libhide_and_shot.so)
+          sed -i 's/^package_name = .*/package_name = "com.hideandshot.hide_and_shot"/' Cargo.toml
+      - name: Build APK (cargo-quad-apk di Docker)
+        run: |
+          cat > build-apk.sh <<'EOS'
+          set -e
+          # Rust bawaan image (1.79) terlalu lama untuk macroquad
+          rustup toolchain install 1.87.0 --profile minimal \
+            --target armv7-linux-androideabi --target aarch64-linux-android
+          export RUSTUP_TOOLCHAIN=1.87.0
+          rustc --version
+          # coba release dulu; kalau gagal, pakai debug (tetap bisa dipasang)
+          cargo quad-apk build --release || cargo quad-apk build
+          EOS
+          docker run --rm -v "$GITHUB_WORKSPACE":/root/src -w /root/src \
+            -e CARGO_APK_RELEASE_KEYSTORE=/root/src/release.keystore \
+            -e CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android \
+            notfl3/cargo-apk bash build-apk.sh
+      - name: Kumpulkan APK
+        run: |
+          APK=$(find target/android-artifacts -name '*.apk' | head -n 1)
+          test -n "$APK" || { echo "APK tidak ditemukan"; exit 1; }
+          echo "APK: $APK"
+          cp "$APK" HideAndShot.apk
+          unzip -l HideAndShot.apk | grep "lib/.*libhide_and_shot.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HideAndShot-android
+          path: HideAndShot.apk
+
+  # Uji pasang + jalan di emulator. Hanya informasi: emulator CI kadang tidak stabil,
+  # jadi kegagalan di sini tidak menggagalkan seluruh workflow maupun rilis.
+  tes-android:
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: HideAndShot-android
+      - name: Aktifkan KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Tulis skrip tes
+        run: |
+          cat > tes.sh <<'EOS'
+          echo "== Library di dalam APK"
+          unzip -l HideAndShot.apk | grep -E "lib/|classes"
+          adb install HideAndShot.apk || exit 1
+          adb logcat -c
+          adb shell monkey -p com.hideandshot.hide_and_shot -c android.intent.category.LAUNCHER 1
+          sleep 30
+          if adb shell pidof com.hideandshot.hide_and_shot; then
+            echo "HASIL: game tetap hidup di emulator"
+            exit 0
+          fi
+          echo "HASIL: game CRASH. Salin baris di bawah ini:"
+          adb logcat -d | grep -iE "hideandshot|FATAL|AndroidRuntime|panic|SAPP|linker|F DEBUG" | tail -n 60
+          exit 1
+          EOS
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          script: bash tes.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
