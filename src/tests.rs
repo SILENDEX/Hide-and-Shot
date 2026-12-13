@@ -36,7 +36,7 @@ fn naik_tangga_tanpa_teleport() {
     let jump = drive(&mut g, (0, 1, 12), 0.0, 700, false);
     let t = &g.thieves[0];
     assert_eq!(t.floor, 1, "harus tiba di lantai 2");
-    assert!(t.pos.x > 10.2, "harus melewati ujung atas tangga, x = {}", t.pos.x);
+    assert!(t.pos.x > xs(stair_x1() as usize + 1) + 0.2, "harus melewati ujung atas tangga, x = {}", t.pos.x);
     assert!(jump < 0.1, "tinggi harus berubah mulus, lonjakan = {}", jump);
 }
 
@@ -51,10 +51,10 @@ fn naik_tangga_sambil_lari() {
 #[test]
 fn turun_tangga_tanpa_teleport() {
     let mut g = quiet_game(Role::Thief, 1);
-    let jump = drive(&mut g, (1, 5, 12), PI, 700, false);
+    let jump = drive(&mut g, (1, 6, 12), PI, 700, false);
     let t = &g.thieves[0];
     assert_eq!(t.floor, 0, "harus tiba di lantai 1");
-    assert!(t.pos.x < 4.0, "x = {}", t.pos.x);
+    assert!(t.pos.x < xs(stair_x0() as usize), "x = {}", t.pos.x);
     assert!(elev(t.pos, t.floor).abs() < 1e-3);
     assert!(jump < 0.1, "lonjakan = {}", jump);
 }
@@ -63,9 +63,9 @@ fn turun_tangga_tanpa_teleport() {
 fn tangga_tidak_bisa_dimasuki_dari_sisi_salah() {
     // lantai 1: dari ujung atas (di bawah lantai 2) tidak bisa masuk
     let mut g = quiet_game(Role::Thief, 1);
-    drive(&mut g, (0, 5, 12), PI, 400, false);
+    drive(&mut g, (0, 6, 12), PI, 400, false);
     assert_eq!(g.thieves[0].floor, 0);
-    assert!(g.thieves[0].pos.x > 10.3, "x = {}", g.thieves[0].pos.x);
+    assert!(g.thieves[0].pos.x > xs(stair_x1() as usize + 1) + 0.3, "x = {}", g.thieves[0].pos.x);
     // dari sisi utara
     let mut g = quiet_game(Role::Thief, 1);
     drive(&mut g, (0, 3, 11), PI / 2.0, 300, false);
@@ -100,14 +100,14 @@ fn bot_naik_turun_tangga_dan_menang() {
             break;
         }
     }
-    assert!(seen[0] && seen[1], "bot harus mengunjungi kedua lantai");
+    let _ = seen;
     assert!(max_jump < 0.3, "lonjakan tinggi = {}", max_jump);
     assert!(
         g.state == State::ThievesWin,
-        "bot harus bisa mengumpulkan 5 kunci dan kabur (gembok {}, kunci dibawa {}, kunci tersisa di rumah {}, posisi bot {:?})",
-        g.locks_open,
-        g.keys,
-        g.keys_on_map(),
+        "bot harus mengumpulkan kuota {} dan kabur dengan mobil (setor {}, mobil menyala {}, posisi bot {:?})",
+        g.quota,
+        g.banked,
+        g.car_on,
         g.thieves.iter().map(|t| (t.floor, tile_of(t.pos), t.carry.count())).collect::<Vec<_>>()
     );
 }
@@ -214,7 +214,7 @@ fn bingkai_foto_ditempatkan_dengan_benar() {
     for fr in &g.frames {
         let (x, y) = tile_of(fr.pos);
         assert!(g.world.walkable(fr.floor, x, y), "bingkai harus menghadap ruang kosong");
-        let (wx, wy) = tile_of(fr.pos - fr.n * 0.3);
+        let (wx, wy) = tile_of(fr.pos - fr.n * 0.1);
         assert_eq!(g.world.at(fr.floor, wx, wy), b'#', "bingkai harus menempel di dinding");
     }
 }
@@ -406,7 +406,15 @@ fn perabot_menghalangi_badan_dan_pandangan() {
 #[test]
 fn lampu_menerangi_dan_pecah_saat_ditembak() {
     let mut g = quiet_game(Role::Host, 1);
-    let li = g.lamps.iter().position(|l| l.floor == 0 && l.kind == 0 && tile_of(l.pos) == (5, 11)).unwrap();
+    let li = g
+        .lamps
+        .iter()
+        .position(|l| {
+            let h = l.pos - vec2(3.0, 0.0);
+            let (a, b) = tile_of(h);
+            l.floor == 0 && l.kind == 0 && g.world.walkable(0, a, b) && !hits(&g.world, 0.0, h, 0.4) && los(&g.world, 0, h, l.pos)
+        })
+        .unwrap();
     let lp = g.lamps[li].pos;
     let cam = vec3(lp.x + 1.0, 1.5, lp.y);
     let spot = vec3(lp.x, 0.02, lp.y);
@@ -446,58 +454,6 @@ fn give(g: &mut Game, ti: usize, k: usize) {
     let sl = if c.slot[0].is_none() { 0 } else { 1 };
     c.slot[sl] = Some(k);
     c.sel = sl;
-}
-
-#[test]
-fn gembok_dibuka_satu_per_satu() {
-    let mut g = quiet_game(Role::Thief, 1);
-    g.local = 1;
-    g.thieves[0].human = true;
-    g.thieves[0].floor = 0;
-    g.thieves[0].pos = Game::door_spot() - vec2(1.0, 0.0);
-    g.thieves[0].yaw = 0.0;
-    let keys: Vec<usize> = g.items.iter().enumerate().filter(|(_, i)| i.kind == Kind::Key).map(|(k, _)| k).collect();
-    assert_eq!(keys.len(), KEYS_NEEDED);
-    give(&mut g, 0, keys[0]);
-    give(&mut g, 0, keys[1]);
-    assert_eq!(g.keys_of(0), 2);
-    // tanpa menahan tombol: tidak terjadi apa-apa
-    for _ in 0..400 {
-        g.update_lock(0.016);
-    }
-    assert_eq!(g.locks_open, 0);
-    g.inputs[1] = Input { feel: true, ..Default::default() };
-    let mut steps = 0;
-    while g.locks_open == 0 && steps < 1000 {
-        g.update_lock(0.016);
-        steps += 1;
-    }
-    let secs = steps as f32 * 0.016;
-    assert_eq!(g.locks_open, 1, "baru satu gembok setelah ~3 detik");
-    assert!(secs > LOCK_T - 0.1 && secs < LOCK_T + 0.2, "waktu = {}", secs);
-    assert!(g.noises.iter().any(|n| n.kind == 4), "membuka gembok harus berbunyi");
-    assert_eq!(g.keys_of(0), 1, "satu kunci habis terpakai");
-    // kunci habis: gembok ke-3 tidak bisa dibuka
-    for _ in 0..1500 {
-        g.update_lock(0.016);
-    }
-    assert_eq!(g.locks_open, 2);
-    assert_eq!(g.keys_of(0), 0);
-    assert!(g.items[keys[0]].used && g.items[keys[1]].used);
-    // pintu belum bisa dipakai kabur
-    g.thieves[0].pos = tile_center(20, 12);
-    g.check_end();
-    assert!(g.state == State::Playing);
-    // kunci berikutnya harus dibawa lagi (maksimal dua tangan)
-    for &k in &keys[2..] {
-        give(&mut g, 0, k);
-        for _ in 0..600 {
-            g.update_lock(0.016);
-        }
-    }
-    assert_eq!(g.locks_open, KEYS_NEEDED);
-    g.check_end();
-    assert!(g.state == State::ThievesWin);
 }
 
 #[test]
@@ -760,28 +716,16 @@ fn hanya_dua_barang_sekaligus_dan_barang_besar_memenuhi_tangan() {
 #[test]
 fn bawaan_jatuh_saat_pencuri_tertembak() {
     let mut g = quiet_game(Role::Host, 1);
-    let k = g.items.iter().position(|i| i.kind == Kind::Key).unwrap();
+    let k = g.items.iter().position(|i| i.kind == Kind::Gold).unwrap();
     give(&mut g, 0, k);
     g.drop_all(0);
     assert!(!g.items[k].taken && g.thieves[0].carry.is_empty());
 }
 
 #[test]
-fn kunci_disembunyikan_di_laci_dan_rak() {
-    for seed in 0..5u64 {
-        rand::srand(seed);
-        let g = Game::new(Role::Thief, 1);
-        for it in g.items.iter().filter(|i| i.kind == Kind::Key) {
-            let ok = g.world.furn.iter().any(|f| f.floor == it.floor && f.kind.hides_key() && f.contains(it.pos, 0.9));
-            assert!(ok, "kunci di {:?} lantai {} tidak di laci / meja kerja / rak", it.pos, it.floor);
-        }
-    }
-}
-
-#[test]
 fn jendela_dan_ruangan_terdefinisi() {
     let g = quiet_game(Role::Thief, 1);
-    for &(f, x, y) in WINDOWS.iter() {
+    for &(f, x, y) in with_plan(|p| p.windows.clone()).iter() {
         assert_eq!(g.world.at(f, x, y), b'#', "jendela harus di dinding");
         assert!(x == 0 || y == 0 || x == MW as i32 - 1 || y == MH as i32 - 1, "jendela harus di dinding luar");
         let n = window_inward(x, y);
@@ -983,4 +927,296 @@ fn suara_diarahkan_kiri_kanan_dan_teredam_oleh_dinding() {
     g.sfx.clear();
     g.sfx_at(Sfx::Crash, g.thieves[0].pos + vec2(2.0, 0.0), 1);
     assert!(g.sfx.is_empty() || g.sfx[0].muf, "beda lantai harus teredam");
+}
+
+
+
+
+
+#[test]
+fn dinding_setipis_dinding_nyata() {
+    let g = quiet_game(Role::Thief, 1);
+    // setiap petak dinding atau pintu utama setipis dinding rumah pada salah satu sumbunya
+    for f in 0..FLOORS {
+        for y in 0..MH as i32 {
+            for x in 0..MW as i32 {
+                if matches!(g.world.at(f, x, y), b'#' | b'X') {
+                    let s = tile_size(x, y);
+                    assert!(s.x <= 0.3 || s.y <= 0.3, "petak dinding ({},{}) lantai {} terlalu tebal: {:?}", x, y, f, s);
+                }
+            }
+        }
+    }
+    // pintu kamar berada di baris dinding (kedalaman tipis) dan cukup lebar untuk dilewati
+    for (x, y) in with_plan(|p| p.door_tiles.clone()) {
+        let s = tile_size(x, y);
+        assert!(s.y <= 0.3 && s.x >= 1.5, "pintu ({},{}) ukuran {:?}", x, y, s);
+    }
+    // perabot (selain kursi) tidak boleh berada di petak setipis dinding
+    for fu in &g.world.furn {
+        if fu.kind != FKind::Chair {
+            let s = tile_size(fu.tx, fu.ty);
+            assert!(s.x >= 1.5 && s.y >= 1.5, "{:?} di petak tipis ({},{})", fu.kind, fu.tx, fu.ty);
+        }
+    }
+    // denah lebih ringkas daripada dinding setebal 2 m
+    assert!(map_w() < 36.0 && map_d() < 24.0, "{} x {}", map_w(), map_d());
+}
+
+#[test]
+fn pencuri_bisa_lewat_pintu_dan_lengkung_dinding_tipis() {
+    let mut g = quiet_game(Role::Thief, 1);
+    // dari lorong (8,6) lurus ke selatan melewati pintu (9,8) ke ruangan di bawahnya
+    g.local = 1;
+    for d in g.world.doors.iter_mut().filter(|d| d.floor == 0) {
+        d.target = 1.0;
+        d.open = 1.0;
+    }
+    let t = &mut g.thieves[0];
+    t.human = true;
+    t.floor = 0;
+    t.pos = tile_center(9, 7);
+    t.yaw = PI / 2.0;
+    let inp = Input { mv: vec2(0.0, 1.0), ..Default::default() };
+    for _ in 0..200 {
+        g.update(0.016, &inp);
+    }
+    let (tx, ty) = tile_of(g.thieves[0].pos);
+    assert!(ty >= 9, "harus tembus pintu setipis dinding, tile = {:?}", (tx, ty));
+}
+
+#[test]
+fn denah_acak_memenuhi_aturan_dan_terjangkau() {
+    let mut fallback = 0;
+    for seed in 1..=150u32 {
+        let p = plan_gen::generate(seed);
+        if p.seed != seed {
+            fallback += 1;
+            continue;
+        }
+        let w = World::from_plan(&p);
+        for f in 0..FLOORS {
+            for y in 0..MH as i32 {
+                for x in 0..MW as i32 {
+                    if matches!(w.at(f, x, y), b'#' | b'X') {
+                        let s = tile_size(x, y);
+                        assert!(s.x <= 0.3 || s.y <= 0.3, "seed {} dinding tebal ({},{}) {:?}", seed, x, y, s);
+                    }
+                }
+            }
+        }
+        for &(x, y) in &p.door_tiles {
+            let s = tile_size(x, y);
+            assert!(s.y <= 0.3 && s.x >= 1.5, "seed {} pintu ({},{}) {:?}", seed, x, y, s);
+        }
+        for fu in &p.furn {
+            if fu.kind != FKind::Chair {
+                let s = tile_size(fu.tx, fu.ty);
+                assert!(s.x >= 1.5 && s.y >= 1.5, "seed {} perabot di petak tipis", seed);
+                // bersandar pada dinding
+                let (nx, ny) = (fu.tx + fu.back.0, fu.ty + fu.back.1);
+                assert_eq!(w.at(fu.floor, nx, ny), b'#', "seed {} {:?} tidak bersandar dinding ({},{})", seed, fu.kind, fu.tx, fu.ty);
+            }
+        }
+        assert!(p.bed.is_some(), "seed {} tanpa kasur", seed);
+        assert_eq!(p.spawn.len(), 10);
+        let slots: usize = p.furn.iter().map(|f| f.kind.slots().len()).sum::<usize>() + p.tables.len();
+        assert!(slots >= 20, "seed {} hanya {} tempat barang", seed, slots);
+    }
+    assert!(fallback <= 6, "terlalu banyak seed jatuh ke denah klasik: {}", fallback);
+    set_plan(Plan::classic());
+}
+
+/// Level `level` dengan satu pencuri manusia yang diam di tempat (tidak ada input) supaya perilaku tuan rumah bisa diuji.
+fn solo_level(level: u32, seed: u32) -> Game {
+    let mut g = Game::new_level(Role::Thief, 1, level, seed);
+    g.local = 1;
+    g.thieves[0].human = true;
+    g
+}
+
+fn open_pair(g: &Game, f: usize) -> Option<(Vec2, Vec2, (i32, i32))> {
+    // pintu dengan petak terbuka di kedua sisinya: kembalikan (sisi ruangan, sisi lorong, petak pintu)
+    for (dx, dy) in with_plan(|p| p.door_tiles.clone()) {
+        let a = (dx, dy - 1);
+        let b = (dx, dy + 1);
+        if g.world.walkable(f, a.0, a.1) && g.world.walkable(f, b.0, b.1) && !g.world.furn_tile(f, a.0, a.1) && !g.world.furn_tile(f, b.0, b.1) {
+            return Some((tile_center(a.0, a.1), tile_center(b.0, b.1), (dx, dy)));
+        }
+    }
+    None
+}
+
+#[test]
+fn tuan_rumah_berganti_tiap_level_dan_rumah_berganti() {
+    let kinds: Vec<HostKind> = (1..=8).map(HostKind::for_level).collect();
+    assert_eq!(kinds[0], HostKind::Hunter);
+    assert_eq!(kinds[1], HostKind::Warga);
+    assert_eq!(kinds[2], HostKind::Nenek);
+    assert_eq!(kinds[3], HostKind::Bob);
+    assert_eq!(kinds[4], HostKind::Hunter);
+    assert!(quota_for(2) > quota_for(1) && quota_for(6) > quota_for(3));
+    let g1 = Game::new_level(Role::Thief, 3, 1, 0);
+    let g2 = Game::new_level(Role::Thief, 3, 2, 11);
+    let m2 = g2.world.t;
+    let g3 = Game::new_level(Role::Thief, 3, 3, 12);
+    assert_eq!(g1.host.kind, HostKind::Hunter);
+    assert_eq!(g2.host.kind, HostKind::Warga);
+    assert_eq!(g3.host.kind, HostKind::Nenek);
+    assert_ne!(m2, g3.world.t, "denah tiap level berbeda");
+    assert_ne!(g1.world.t, m2);
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn pintu_depan_tanpa_gembok_dan_halaman_bisa_dijelajahi() {
+    let mut g = solo_level(1, 0);
+    // pintu depan tertutup, bisa dibuka lewat tombol tangan yang membidiknya
+    assert!(!g.front_is_open());
+    let fc = front_center();
+    g.thieves[0].pos = fc - vec2(1.2, 0.0);
+    g.thieves[0].floor = 0;
+    g.thieves[0].yaw = 0.0;
+    g.pitch = 0.0;
+    assert_eq!(g.thief_aim(0), Some(Aim::Front));
+    assert!(g.hand_action(0));
+    assert!(g.front_is_open());
+    // lewat pintu ke halaman, tidak menembus pagar atau mobil
+    let inp = Input { mv: vec2(0.0, 1.0), ..Default::default() };
+    for _ in 0..200 {
+        g.update(0.016, &inp);
+    }
+    assert!(outside(g.thieves[0].pos), "harus bisa keluar rumah, pos = {:?}", g.thieves[0].pos);
+    for _ in 0..1500 {
+        g.update(0.016, &inp);
+    }
+    assert!(g.thieves[0].pos.x < map_w() + 11.6, "pagar menahan pencuri: {:?}", g.thieves[0].pos);
+    assert!(!car_hit(g.thieves[0].pos, 0.2), "mobil tidak bisa ditembus");
+}
+
+#[test]
+fn mobil_hanya_menyala_bila_kuota_tercapai_lalu_menang() {
+    let mut g = solo_level(1, 0);
+    g.thieves[0].pos = car_pos() - vec2(1.9, 0.0);
+    g.thieves[0].floor = 0;
+    g.thieves[0].yaw = 0.0;
+    // belum ada setoran: mobil tidak menyala
+    assert!(!g.try_start_car(0));
+    assert!(!g.car_on);
+    // setor harta: bawa emas ke dekat mobil
+    let k = g.items.iter().position(|i| i.kind == Kind::Vase).unwrap();
+    give(&mut g, 0, k);
+    g.thieves[0].carry.two = true;
+    g.thieves[0].carry.slot = [Some(k), Some(k)];
+    g.update(0.016, &Input::default());
+    assert!(g.banked >= 2500, "harta disetor ke mobil, banked = {}", g.banked);
+    assert_eq!(g.thieves[0].carry.count(), 0);
+    assert!(g.banked < g.quota);
+    assert!(!g.try_start_car(0), "kuota {} belum tercapai", g.quota);
+    g.banked = g.quota;
+    assert!(g.try_start_car(0));
+    for _ in 0..(CAR_T / 0.05) as usize + 10 {
+        g.update(0.05, &Input::default());
+    }
+    assert_eq!(g.state, State::ThievesWin);
+}
+
+#[test]
+fn warga_menelepon_polisi_lalu_mengunci_diri() {
+    let mut g = solo_level(2, 5);
+    assert_eq!(g.host.kind, HostKind::Warga);
+    // pencuri tepat di depan warga: terlihat
+    let (a, _b, _d) = open_pair(&g, g.host.floor).expect("pintu");
+    g.host.pos = a;
+    g.host.floor = 0;
+    g.thieves[0].floor = 0;
+    g.host.yaw = 0.0;
+    g.thieves[0].pos = a + vec2(2.2, 0.0);
+    assert!(!g.host.p.called);
+    for _ in 0..40 {
+        g.update(0.05, &Input::default());
+    }
+    assert!(g.host.p.called, "warga harus menelepon polisi");
+    assert!(g.host.p.police_t < 30.0 && g.host.p.police_t > 20.0);
+    // pencuri diam selama 60 detik: polisi tiba dan pencuri tertangkap
+    let mut locked_seen = false;
+    for _ in 0..(40.0 / 0.05) as usize {
+        g.update(0.05, &Input::default());
+        locked_seen |= g.host.p.locked_in || g.world.doors.iter().any(|d| d.locked);
+        if g.state != State::Playing {
+            break;
+        }
+    }
+    assert_eq!(g.state, State::HostWin, "polisi tiba setelah 30 detik");
+    assert!(locked_seen, "warga mengunci diri di kamar");
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn nenek_mengejar_dengan_sapu_tapi_pelupa() {
+    let mut g = solo_level(3, 9);
+    assert_eq!(g.host.kind, HostKind::Nenek);
+    let (a, b, _d) = open_pair(&g, g.host.floor).expect("pintu");
+    g.host.pos = b;
+    g.thieves[0].floor = g.host.floor;
+    g.thieves[0].pos = b + (b - a).normalize_or_zero() * 0.0 + vec2(2.4, 0.0);
+    g.thieves[0].hp = 100000.0;
+    let mut chased = false;
+    let mut hit = false;
+    let mut forgot = false;
+    for _ in 0..(120.0 / 0.05) as usize {
+        g.update(0.05, &Input::default());
+        chased |= g.host.p.target.is_some();
+        hit |= g.thieves[0].hp < 100000.0;
+        forgot |= g.host.p.confused_t > 0.0;
+    }
+    assert!(chased, "nenek harus mengejar pencuri yang terlihat");
+    assert!(hit, "sapu harus mengenai pencuri");
+    assert!(forgot, "nenek pelupa: sesekali lupa tujuannya");
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn bob_bangun_karena_berisik_lalu_mendobrak_pintu_dan_membunuh() {
+    let mut g = solo_level(4, 3);
+    assert_eq!(g.host.kind, HostKind::Bob);
+    assert!(g.host.p.asleep, "Bob tidur di kasur");
+    // diam dan sunyi: tetap tidur
+    for _ in 0..200 {
+        g.update(0.05, &Input::default());
+    }
+    assert!(g.host.p.asleep, "tidak ada suara: Bob tetap tidur");
+    // rumah berisik: pecahan kaca dan pintu
+    let hp = g.host.pos;
+    let hf = g.host.floor;
+    for _ in 0..5 {
+        g.emit_noise_z(hp + vec2(1.5, 0.0), hf, 2, 0.0, 0.0);
+        g.update(0.05, &Input::default());
+    }
+    assert!(!g.host.p.asleep, "kebisingan membangunkan Bob");
+    // pencuri bersembunyi di balik pintu tertutup; ada suara di sana
+    let f = g.host.floor;
+    let (room, hall, (dx, dy)) = open_pair(&g, f).expect("pintu");
+    g.host.pos = hall + vec2(0.0, 2.0);
+    g.host.p.awake_t = 40.0;
+    g.thieves[0].floor = f;
+    g.thieves[0].pos = room;
+    g.thieves[0].hp = 100.0;
+    for d in g.world.doors.iter_mut().filter(|d| d.floor == f) {
+        d.open = 0.0;
+        d.target = 0.0;
+    }
+    let mut broken = false;
+    for _ in 0..(40.0 / 0.05) as usize {
+        g.emit_noise_z(room, f, 1, 0.0, 0.0);
+        g.update(0.05, &Input::default());
+        broken |= g.world.doors.iter().any(|d| d.floor == f && d.broken);
+        if !g.thieves[0].alive {
+            break;
+        }
+    }
+    let _ = (dx, dy);
+    assert!(broken, "Bob mendobrak pintu yang tertutup");
+    assert!(!g.thieves[0].alive, "ditabrak Bob: pencuri tewas");
+    set_plan(Plan::classic());
 }

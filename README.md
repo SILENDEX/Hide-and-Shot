@@ -103,3 +103,33 @@ Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan
   suasana malam (jangkrik, kulkas, angin). Suara berarah kiri-kanan (stereo) dan teredam bila terhalang dinding, jauh, atau beda lantai.
 - **Android otomatis landscape** (`sensorLandscape`, boleh terbalik kiri/kanan mengikuti sensor) lewat `Cargo.toml`.
 - **Cahaya.** Warna hangat di dekat lampu dan kebiruan di tepi gelap, kurva gamma, dan sisi benda yang menghadap lampu lebih terang.
+
+## Pembaruan: dinding setipis dinding rumah
+
+- Dulu satu dinding = satu petak penuh 2 m, jadi antar ruangan terasa seperti terowongan dan pintu sedalam 2 m.
+  Sekarang kolom dan baris peta yang berisi dinding hanya setebal **0,2 m** (`THIN`, daftar `THIN_COLS` dan `THIN_ROWS` di `main.rs`),
+  sedangkan ruangan tetap 2 m per petak. Semua posisi dihitung lewat `XS` / `YS` (batas tiap kolom dan baris),
+  `tile_of`, `tile_center`, `tile_size`, jadi data peta, perabot, dan tabrakan tetap berbasis petak.
+- Aturan peta baru: setiap petak `#` harus berada di salah satu kolom/baris tipis (diperiksa tes `dinding_setipis_dinding_nyata`).
+  Perabot tidak boleh berdiri di petak tipis (kecuali kursi di sekitar meja makan).
+- Denah disesuaikan: sekat di baris lorong kedua dihapus, dinding kanan ruang bawah digeser satu petak, pintu kamar tangga
+  pindah ke kolom 6, jendela kamar utama lantai 2 ke kolom 4, dan beberapa perabot digeser ke petak yang benar.
+- Bot melewati daun pintu terbuka tanpa tersangkut dan menutup pintu yang menjepit mereka.
+
+## Pembaruan: misi bergaya Lethal Company
+
+- **Tanpa gembok dan kunci.** Pintu depan cukup dibuka dengan tombol tangan (bidik pintunya). Di luar ada halaman berpagar dan **mobil**
+  pelarian; rumah terlihat dari luar dan tidak ada teleport.
+- **Kuota.** Bawa harta ke dekat mobil (otomatis disetor). Mobil hanya bisa dinyalakan bila harta yang disetor mencapai kuota level
+  (`quota_for`, naik tiap level). Setelah mesin menyala, kamu harus ada di dekat mobil saat ia berangkat. Panah di layar menunjuk mobil.
+- **Rumah berganti tiap misi.** Level 1 memakai denah rancangan tangan; level berikutnya memakai denah acak (`plan_gen.rs`) dari benih
+  yang sama di semua pemain LAN. Menang = level berikutnya (rumah baru, kuota naik), kalah = ulang misi yang sama.
+  Aturan denah acak diperiksa lewat tes (dinding tipis, semua ruangan dan perabot terjangkau, tangga punya ruang masuk-keluar).
+- **Tuan rumah berbeda tiap level** (`hosts.rs`, urutan Pemburu, Warga, Nenek, Bob, lalu berulang):
+  - Pemburu: senapan, peka suara (seperti sebelumnya).
+  - Warga: menelepon polisi begitu melihat atau mendengar maling; polisi tiba 30 detik kemudian (pencuri tertangkap bila mobil belum
+    menyala), lalu ia lari ke kamar dan mengunci pintunya.
+  - Nenek: mengejar dan memukul dengan sapu (3 pukulan), tapi pelupa: ingatannya cepat hilang, lalu ia bingung sebentar.
+  - Bob: tidur di kasur; bila rumah berisik (ada bar kebisingan di layar) ia bangun, berlari sangat cepat berkeliling rumah, mendobrak
+    pintu tertutup sampai terlempar, dan sekali tabrak pencuri tewas. Setelah lama tak ada suara ia tidur lagi.
+  Tuan rumah yang dimainkan manusia memakai tombol aksi tokohnya (tembak, telepon / kunci kamar, ayun sapu, bangun).

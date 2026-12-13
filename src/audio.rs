@@ -700,3 +700,186 @@ pub fn door_shut(v: u32) -> Vec<f32> {
     reverb(&mut s, 1.1, 0.55);
     finish(s, 0.85)
 }
+
+// ---------------------------------------------------------------- mobil, polisi, telepon, sapu, pintu dobrak
+
+/// Filter lolos-pita sederhana (highpass lalu lowpass) pada salinan.
+fn band(v: &[f32], hp: f32, lp: f32) -> Vec<f32> {
+    let mut o = v.to_vec();
+    highpass(&mut o, hp);
+    lowpass(&mut o, lp);
+    o
+}
+
+/// Mesin mobil: starter berderak, lalu menyala dan idle (harmonik pembakaran, bukan noise rendah).
+pub fn engine() -> Vec<f32> {
+    let mut r = Rng(901);
+    let mut v = buf(3.2);
+    // starter: motor berputar dengan dengkul kompresi
+    for i in 0..(0.85 * RATE as f32) as usize {
+        let t = tm(i);
+        let f = 70.0 + 45.0 * (t * 2.0 * PI * 5.5).sin().abs();
+        let pulse = 0.55 + 0.45 * (t * 2.0 * PI * 9.0).sin();
+        v[i] += (t * 2.0 * PI * f).sin() * pulse * 0.55 + (t * 2.0 * PI * 480.0).sin() * 0.08 * pulse;
+        if i % 600 < 50 {
+            v[i] += r.n() * 0.04;
+        }
+    }
+    // mesin hidup: frekuensi pembakaran naik dari 14 Hz ke 27 Hz, banyak harmonik, ketidakteraturan kecil
+    let start = (0.8 * RATE as f32) as usize;
+    let mut ph = 0.0f32;
+    let mut rough = 1.0f32;
+    for i in start..v.len() {
+        let t = tm(i - start);
+        let rpm = 27.0 - 13.0 * (-t * 5.0).exp();
+        ph += 2.0 * PI * rpm / RATE as f32;
+        if (i - start) % 1100 == 0 {
+            rough = 0.85 + 0.3 * r.u();
+        }
+        let mut x = 0.0;
+        for k in 1..=18 {
+            let a = 1.0 / (k as f32).powf(0.75);
+            x += (ph * k as f32).sin() * a * if k % 2 == 0 { 0.7 } else { 1.0 };
+        }
+        let env = (t * 12.0).min(1.0) * if i + 4000 > v.len() { (v.len() - i) as f32 / 4000.0 } else { 1.0 };
+        v[i] += x * 0.09 * rough * env;
+    }
+    let mut hiss: Vec<f32> = (0..v.len()).map(|_| r.n()).collect();
+    lowpass(&mut hiss, 0.12);
+    for i in start..v.len() {
+        v[i] += hiss[i] * 0.12;
+    }
+    reverb(&mut v, 0.7, 0.25);
+    finish(v, 0.8)
+}
+
+/// Sirene polisi yang terdengar dari jauh (yelp berulang), dibuat tumpul seperti melewati jendela.
+pub fn siren() -> Vec<f32> {
+    let mut v = buf(4.0);
+    let mut ph = 0.0f32;
+    for i in 0..v.len() {
+        let t = tm(i);
+        let cyc = (t / 0.55).fract();
+        let f = 650.0 + 800.0 * (cyc * PI).sin();
+        ph += 2.0 * PI * f / RATE as f32;
+        let tone = ph.sin() + 0.45 * (ph * 2.0).sin() + 0.25 * (ph * 3.0).sin();
+        let env = (t * 6.0).min(1.0) * (1.0 - (t - 3.6).max(0.0) / 0.4);
+        v[i] = tone * env * 0.4;
+    }
+    lowpass(&mut v, 0.35);
+    reverb(&mut v, 1.4, 0.5);
+    finish(v, 0.55)
+}
+
+/// Menelepon: tiga nada tekan (1-1-0) lalu nada sambung.
+pub fn dial() -> Vec<f32> {
+    let mut v = buf(2.2);
+    let keys = [(697.0f32, 1209.0f32), (697.0, 1209.0), (941.0, 1336.0)];
+    for (k, &(a, b)) in keys.iter().enumerate() {
+        let s = (0.05 + 0.2 * k as f32 * RATE as f32 / RATE as f32) * RATE as f32;
+        let n = (0.12 * RATE as f32) as usize;
+        for j in 0..n {
+            let t = j as f32 / RATE as f32;
+            let env = (1.0 - j as f32 / n as f32).powf(0.3) * (t * 400.0).min(1.0);
+            let i = s as usize + j;
+            if i < v.len() {
+                v[i] += ((t * 2.0 * PI * a).sin() + (t * 2.0 * PI * b).sin()) * 0.25 * env;
+            }
+        }
+    }
+    // nada sambung 425 Hz: 0.4 s nyala, 0.2 s jeda
+    for i in (0.85 * RATE as f32) as usize..v.len() {
+        let t = tm(i) - 0.85;
+        if (t % 0.6) < 0.4 {
+            v[i] += (tm(i) * 2.0 * PI * 425.0).sin() * 0.2;
+        }
+    }
+    lowpass(&mut v, 0.6);
+    finish(v, 0.5)
+}
+
+/// Sapu diayun: desir sapuan ijuk (noise bergeser) dan batang yang membelah udara.
+pub fn whoosh() -> Vec<f32> {
+    let mut r = Rng(902);
+    let mut v = buf(0.45);
+    let noise: Vec<f32> = (0..v.len()).map(|_| r.n()).collect();
+    let mut lo = noise.clone();
+    lowpass(&mut lo, 0.08);
+    let mut hi = band(&noise, 0.3, 0.7);
+    for i in 0..v.len() {
+        let t = tm(i);
+        let env = (t / 0.22).min(1.0).powf(1.5) * (1.0 - ((t - 0.22) / 0.23).clamp(0.0, 1.0)).powf(1.2);
+        let sweep = ((t / 0.3).min(1.0) * 0.8 + 0.2).clamp(0.0, 1.0);
+        v[i] = (lo[i] * 4.0 * (1.0 - sweep * 0.5) + hi[i] * 0.9 * sweep) * env;
+    }
+    let _ = &mut hi;
+    finish(v, 0.6)
+}
+
+/// Pintu didobrak: papan retak, engsel patah, serpihan kayu jatuh.
+pub fn smash() -> Vec<f32> {
+    let mut v = layered("wood_heavy_0", 0.9, 1.1, 0.5, None);
+    let mut r = Rng(903);
+    v.resize(v.len().max((1.3 * RATE as f32) as usize), 0.0);
+    mix(&mut v, &real("hard_0", 0.8), 0.02, 0.9);
+    // retakan kayu dan engsel logam
+    for (k, t0) in [0.0f32, 0.04, 0.09, 0.15].iter().enumerate() {
+        modal(&mut v, *t0, &[(260.0 + 90.0 * k as f32, 22.0, 1.0), (910.0, 40.0, 0.5), (2300.0, 70.0, 0.3)], 0.5, &mut r);
+    }
+    modal(&mut v, 0.1, &[(1700.0, 16.0, 1.0), (3300.0, 24.0, 0.6)], 0.3, &mut r);
+    // serpihan jatuh
+    for k in 0..9 {
+        let f = 500.0 + 1800.0 * r.u();
+        modal(&mut v, 0.3 + 0.07 * k as f32, &[(f, 60.0, 1.0)], 0.18 * (-(k as f32) * 0.2).exp(), &mut r);
+    }
+    reverb(&mut v, 1.1, 0.5);
+    finish(v, 0.95)
+}
+
+/// Dengkur: tarikan napas bergetar pelan lalu hembusan, lembut dan dalam.
+pub fn snore() -> Vec<f32> {
+    let mut r = Rng(904);
+    let mut v = buf(3.0);
+    let noise: Vec<f32> = (0..v.len()).map(|_| r.n()).collect();
+    let mut body = band(&noise, 0.02, 0.09);
+    for i in 0..v.len() {
+        let t = tm(i);
+        let cyc = (t / 3.0).fract();
+        // tarik napas (0..1.1 s) dengan getaran langit-langit mulut, hembus (1.5..2.6 s) lebih halus
+        let (env, flutter) = if cyc < 0.37 {
+            ((cyc / 0.37 * PI).sin().powf(0.8), 0.55 + 0.45 * (t * 2.0 * PI * 24.0).sin())
+        } else if cyc > 0.5 && cyc < 0.87 {
+            (((cyc - 0.5) / 0.37 * PI).sin().powf(1.2) * 0.7, 0.8 + 0.2 * (t * 2.0 * PI * 19.0).sin())
+        } else {
+            (0.0, 1.0)
+        };
+        let tone = (t * 2.0 * PI * 105.0).sin() * 0.35 + (t * 2.0 * PI * 210.0).sin() * 0.15;
+        v[i] = (body[i] * 9.0 + tone) * env * flutter;
+    }
+    lowpass(&mut v, 0.2);
+    reverb(&mut v, 0.8, 0.3);
+    finish(v, 0.45)
+}
+
+/// Bob terbangun: raungan marah (harmonik dengan getar suara dan noise napas), menanjak.
+pub fn scream() -> Vec<f32> {
+    let mut r = Rng(905);
+    let mut v = buf(1.4);
+    let mut ph = 0.0f32;
+    for i in 0..v.len() {
+        let t = tm(i);
+        let f = 95.0 + 55.0 * (t / 0.5).min(1.0) + 6.0 * (t * 2.0 * PI * 6.0).sin();
+        ph += 2.0 * PI * f / RATE as f32;
+        let mut x = 0.0;
+        for k in 1..=24 {
+            // dua formant: sekitar 700 Hz dan 1200 Hz
+            let hz = f * k as f32;
+            let g = (-((hz - 700.0) / 350.0).powi(2)).exp() + 0.7 * (-((hz - 1250.0) / 400.0).powi(2)).exp() + 0.08;
+            x += (ph * k as f32).sin() * g / (k as f32).sqrt();
+        }
+        let env = (t * 20.0).min(1.0) * (1.0 - ((t - 1.0) / 0.4).clamp(0.0, 1.0));
+        v[i] = (x * 0.25 + r.n() * 0.05) * env;
+    }
+    reverb(&mut v, 0.9, 0.3);
+    finish(v, 0.85)
+}

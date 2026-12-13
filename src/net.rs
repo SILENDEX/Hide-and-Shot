@@ -31,8 +31,6 @@ impl Rd<'_> {
         (self.u8() as usize).min(FLOORS - 1)
     }
 }
-const MAP_W: f32 = MW as f32 * TILE;
-const MAP_D: f32 = MH as f32 * TILE;
 fn q16(v: f32, scale: f32) -> u16 {
     (v / scale * 65535.0).clamp(0.0, 65535.0).round() as u16
 }
@@ -119,6 +117,9 @@ pub struct Lan {
     role: Role,
     n: usize,
     seed: u32,
+    /// level misi dan benih denah rumah (sama di semua pemain)
+    level: u32,
+    pseed: u32,
     tick: u32,
     pid: usize,
     addr: Option<SocketAddr>,
@@ -146,6 +147,8 @@ impl Lan {
             role,
             n,
             seed: 0,
+            level: 1,
+            pseed: 0,
             tick: 0,
             pid: 0,
             addr: None,
@@ -247,7 +250,7 @@ impl Lan {
     fn begin(&mut self, mobile: bool) {
         self.seed = macroquad::miniquad::date::now() as u32;
         rand::srand(self.seed as u64);
-        let mut g = Game::new(self.role, self.n);
+        let mut g = Game::new_level(self.role, self.n, self.level, self.pseed);
         for p in &self.peers {
             g.set_human(p.pid, true);
         }
@@ -280,6 +283,8 @@ impl Lan {
         b.extend_from_slice(&self.seed.to_le_bytes());
         b.extend_from_slice(&self.tick.to_le_bytes());
         b.push(self.n as u8);
+        b.extend_from_slice(&self.level.to_le_bytes());
+        b.extend_from_slice(&self.pseed.to_le_bytes());
         g.write(&mut b);
         g.events.clear();
         if let Some(sock) = self.sock.as_ref() {
@@ -308,6 +313,7 @@ impl Lan {
                 self.seen = Instant::now();
                 let mut r = Rd(&data[..data.len() - 1]);
                 let (seed, tick, n) = (r.u32(), r.u32(), r.u8() as usize);
+                let (level, pseed) = (r.u32(), r.u32());
                 let pid = (data[data.len() - 1] as usize).min(n.min(10));
                 let fresh = self.game.is_none() || seed != self.seed;
                 if !fresh && tick <= self.tick {
@@ -316,7 +322,9 @@ impl Lan {
                 if fresh {
                     rand::srand(seed as u64);
                     let role = if pid == 0 { Role::Host } else { Role::Thief };
-                    let mut g = Game::new(role, n);
+                    let mut g = Game::new_level(role, n, level, pseed);
+                    self.level = level;
+                    self.pseed = pseed;
                     g.local = pid;
                     self.game = Some(g);
                     self.pid = pid;
@@ -433,7 +441,17 @@ impl Lan {
             g.render(mobile, ts);
             let done = g.state != State::Playing && g.end_t > 1.2;
             let lost = !self.server && self.seen.elapsed().as_secs() >= 5;
-            if inp.back || lost || (done && (tap_pos().is_some() || is_key_pressed(KeyCode::Enter))) {
+            // server memulai misi berikutnya (menang) atau mengulang misi yang sama (kalah); klien ikut otomatis
+            if self.server && done && (tap_pos().is_some() || is_key_pressed(KeyCode::Enter)) {
+                let won = self.game.as_ref().map_or(false, |g| g.state == State::ThievesWin);
+                if won {
+                    self.level += 1;
+                    self.pseed = self.pseed.wrapping_mul(1664525).wrapping_add(1013904223 ^ self.level);
+                }
+                self.begin(mobile);
+                return false;
+            }
+            if inp.back || lost {
                 self.leave(mobile);
                 return true;
             }
@@ -518,8 +536,8 @@ impl Game {
             b.extend_from_slice(&[sl(t.carry.slot[0]), sl(t.carry.slot[1]), t.carry.sel as u8 | (t.carry.two as u8) << 1]);
         }
         for it in &self.items {
-            b.extend_from_slice(&q16(it.pos.x, MAP_W).to_le_bytes());
-            b.extend_from_slice(&q16(it.pos.y, MAP_D).to_le_bytes());
+            b.extend_from_slice(&q16(it.pos.x, map_w()).to_le_bytes());
+            b.extend_from_slice(&q16(it.pos.y, map_d()).to_le_bytes());
             b.extend_from_slice(&q16(it.z, 6.5).to_le_bytes());
             b.push((it.yaw.rem_euclid(2.0 * PI) / (2.0 * PI) * 255.0) as u8);
             b.push((it.tilt / 1.6 * 255.0).clamp(0.0, 255.0) as u8);
@@ -541,9 +559,10 @@ impl Game {
             b.extend_from_slice(&[*s as u8, *f as u8, (z * 50.0).clamp(0.0, 255.0) as u8, (g * 100.0).clamp(0.0, 255.0) as u8]);
         }
         b.extend_from_slice(&self.loot.to_le_bytes());
-        b.extend_from_slice(&[self.keys as u8, self.kills as u8, self.state as u8]);
-        b.push(self.locks_open as u8);
-        b.push((self.lock_prog / LOCK_T * 255.0).clamp(0.0, 255.0) as u8);
+        b.extend_from_slice(&[self.kills as u8, self.state as u8]);
+        b.extend_from_slice(&self.banked.to_le_bytes());
+        b.push(self.front_is_open() as u8 | (self.car_on as u8) << 1);
+        b.push((self.car_t / CAR_T * 255.0).clamp(0.0, 255.0) as u8);
         let mut bits = vec![0u8; (self.lamps.len() + 7) / 8];
         for (i, l) in self.lamps.iter().enumerate() {
             if l.on {
@@ -552,8 +571,15 @@ impl Game {
         }
         b.extend_from_slice(&bits);
         for d in &self.world.doors {
-            b.push((d.target > 0.5) as u8 | ((d.swing < 0.0) as u8) << 1);
+            b.push((d.target > 0.5) as u8 | ((d.swing < 0.0) as u8) << 1 | (d.locked as u8) << 2 | (d.broken as u8) << 3);
         }
+        // keadaan khusus tuan rumah (telepon polisi, tidur, bingung, ayunan sapu)
+        let p = &self.host.p;
+        b.push(p.called as u8 | (p.asleep as u8) << 1 | ((p.confused_t > 0.0) as u8) << 2 | (p.locked_in as u8) << 3);
+        b.push(p.police_t.clamp(0.0, 255.0) as u8);
+        b.push((p.phone_t * 50.0).clamp(0.0, 255.0) as u8);
+        b.push((p.noise_acc * 200.0).clamp(0.0, 255.0) as u8);
+        b.push((p.swing_t * 100.0).clamp(0.0, 255.0) as u8);
     }
 
     fn read(&mut self, r: &mut Rd) {
@@ -597,8 +623,8 @@ impl Game {
         }
         let mut broke: Vec<Kind> = Vec::new();
         for it in self.items.iter_mut() {
-            let x = dq16(r.u16(), MAP_W);
-            let y = dq16(r.u16(), MAP_D);
+            let x = dq16(r.u16(), map_w());
+            let y = dq16(r.u16(), map_d());
             it.pos = vec2(x, y);
             it.z = dq16(r.u16(), 6.5);
             it.yaw = r.u8() as f32 / 255.0 * 2.0 * PI;
@@ -647,6 +673,13 @@ impl Game {
                 15 => Sfx::HitHard,
                 16 => Sfx::HitSoft,
                 17 => Sfx::HitCeramic,
+                18 => Sfx::Engine,
+                19 => Sfx::Siren,
+                20 => Sfx::Dial,
+                21 => Sfx::Whoosh,
+                22 => Sfx::Smash,
+                23 => Sfx::Snore,
+                24 => Sfx::Scream,
                 _ => Sfx::Frame,
             };
             let floor = r.floor();
@@ -656,22 +689,32 @@ impl Game {
         }
         self.events.clear();
         self.loot = r.u32();
-        let (keys, kills) = (r.u8() as usize, r.u8() as usize);
+        let kills = r.u8() as usize;
         self.state = match r.u8() {
             0 => State::Playing,
             1 => State::ThievesWin,
             _ => State::HostWin,
         };
-        let locks = r.u8() as usize;
-        self.lock_prog = r.u8() as f32 / 255.0 * LOCK_T;
-        if locks > self.locks_open {
-            if locks >= KEYS_NEEDED {
-                self.say("Semua gembok terbuka! Kabur lewat pintu!", 3.0);
+        let banked = r.u32();
+        if banked > self.banked {
+            if banked >= self.quota {
+                self.say("Kuota tercapai! Nyalakan mobil", 3.0);
             } else {
-                self.say(&format!("Gembok {}/{} terbuka", locks, KEYS_NEEDED), 2.0);
+                self.say(&format!("Mobil {}/{}", banked, self.quota), 2.0);
             }
         }
-        self.locks_open = locks;
+        self.banked = banked;
+        let flags = r.u8();
+        let (fx, fy) = self.front_cell();
+        let open = flags & 1 != 0;
+        self.world.t[0][fy][fx] = if open { b'.' } else { b'X' };
+        self.front_open = open;
+        let car_on = flags & 2 != 0;
+        if car_on && !self.car_on && me > 0 {
+            self.say("Mesin menyala! Naik ke mobil!", 3.0);
+        }
+        self.car_on = car_on;
+        self.car_t = r.u8() as f32 / 255.0 * CAR_T;
         let nb = (self.lamps.len() + 7) / 8;
         let bits: Vec<u8> = (0..nb).map(|_| r.u8()).collect();
         for (i, l) in self.lamps.iter_mut().enumerate() {
@@ -685,14 +728,30 @@ impl Game {
             let v = r.u8();
             d.target = (v & 1) as f32;
             d.swing = if v & 2 != 0 { -1.0 } else { 1.0 };
+            d.locked = v & 4 != 0;
+            let broken = v & 8 != 0;
+            if broken && !d.broken {
+                d.fly_t = 0.0;
+                d.fly = vec2(d.swing, 0.0);
+            }
+            d.broken = broken;
         }
-        if keys > self.keys && me > 0 {
-            self.say(&format!("Kunci diambil (dibawa {})", keys), 2.0);
-        }
+        let fl = r.u8();
+        let (police, phone, noise, swing) = (r.u8() as f32, r.u8() as f32 / 50.0, r.u8() as f32 / 200.0, r.u8() as f32 / 100.0);
+        let p = &mut self.host.p;
+        p.called = fl & 1 != 0;
+        let was_asleep = p.asleep;
+        p.asleep = fl & 2 != 0;
+        p.confused_t = if fl & 4 != 0 { 1.0 } else { 0.0 };
+        p.locked_in = fl & 8 != 0;
+        p.police_t = police;
+        p.phone_t = phone;
+        p.noise_acc = noise;
+        p.swing_t = swing;
+        let _ = was_asleep;
         if kills > self.kills {
             self.say("Pencuri tertembak!", 2.0);
         }
-        self.keys = keys;
         self.kills = kills;
     }
 }
@@ -715,9 +774,9 @@ mod tests {
         a.items[gi].moving = true;
         a.frames[2].trigger();
         a.lamps[3].on = false;
-        a.keys = 4;
-        a.locks_open = 2;
-        a.lock_prog = 1.5;
+        a.banked = 1700;
+        a.car_t = 1.1;
+        a.car_on = true;
         a.emit_noise(vec2(5.0, 5.0), 0, 3, 0.0);
         a.emit_noise_z(vec2(6.0, 5.0), 0, 2, 0.0, 0.85);
         let mut b = Vec::new();
@@ -737,7 +796,7 @@ mod tests {
         assert_eq!(c.noises[1].kind, 2);
         assert!(!c.shards.is_empty(), "pecahan harus muncul juga di klien");
         assert!(!c.lamps[3].on && c.lamps[2].on, "lampu pecah harus ikut terkirim");
-        assert_eq!(c.locks_open, 2);
-        assert!((c.lock_prog - 1.5).abs() < 0.02);
+        assert_eq!(c.banked, 1700);
+        assert!(c.car_on && (c.car_t - 1.1).abs() < 0.02);
     }
 }

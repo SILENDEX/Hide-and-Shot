@@ -4,7 +4,6 @@
 use super::*;
 use crate::tex;
 
-pub const LOCK_T: f32 = 3.0; // detik untuk membuka satu gembok
 pub const LAMP_Z: f32 = 2.55; // tinggi bohlam di atas lantai
 const LAMP_R: f32 = 9.0; // jangkauan cahaya lampu (m)
 const LAMP_I: f32 = 1.0;
@@ -12,8 +11,6 @@ const AMBIENT: f32 = 0.07; // cahaya samar dari luar
 pub const HOST_EYE: f32 = 1.8; // tinggi mata tuan rumah (badannya besar)
 pub const REACH: f32 = 1.25; // jangkauan tangan saat meraba
 /// Titik di sisi dalam pintu utama (petak 21,12).
-pub const DOOR_X: f32 = 21.0 * TILE;
-pub const DOOR_Y: f32 = 12.5 * TILE;
 
 fn col(r: f32, g: f32, b: f32) -> Color {
     Color::new(r, g, b, 1.0)
@@ -133,15 +130,23 @@ pub struct Furn {
     pub shift: f32,
     /// geser sepanjang dinding (meter), dipakai meja samping tempat tidur
     pub side: f32,
+    /// geser bebas dari titik hitung (meter), untuk kursi di sekitar meja
+    pub off: Vec2,
 }
 
 impl Furn {
+    pub fn new(kind: FKind, floor: usize, tx: i32, ty: i32, back: (i32, i32)) -> Furn {
+        mk(floor, tx, ty, kind, back)
+    }
     pub fn center(&self) -> Vec2 {
         let (_, d, _) = self.kind.dims();
         let c = tile_center(self.tx, self.ty);
+        let sz = tile_size(self.tx, self.ty);
         let b = vec2(self.back.0 as f32, self.back.1 as f32);
         let along = vec2(b.y.abs(), b.x.abs());
-        c + b * (TILE / 2.0 - d / 2.0 - self.shift) + along * self.side
+        // dinding tipis ada di petak sebelah: sisi petak ini adalah permukaan dinding
+        let half = if self.back.0 != 0 { sz.x / 2.0 } else { sz.y / 2.0 };
+        c + b * (half - d / 2.0 - self.shift) + along * self.side + self.off
     }
     /// Setengah ukuran persegi di peta (x, y).
     pub fn half(&self) -> Vec2 {
@@ -178,10 +183,14 @@ impl Furn {
         self.side = v;
         self
     }
+    fn at(mut self, x: f32, y: f32) -> Furn {
+        self.off = vec2(x, y);
+        self
+    }
 }
 
 fn mk(floor: usize, tx: i32, ty: i32, kind: FKind, back: (i32, i32)) -> Furn {
-    Furn { kind, floor, tx, ty, back, style: ((tx + ty * 2 + floor as i32) % 3) as u8, shift: 0.0, side: 0.0 }
+    Furn { kind, floor, tx, ty, back, style: ((tx + ty * 2 + floor as i32) % 3) as u8, shift: 0.0, side: 0.0, off: Vec2::ZERO }
 }
 
 /// Letak semua perabot, dikelompokkan per ruangan sesuai fungsinya.
@@ -202,7 +211,7 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(0, 1, 2, Counter, w).st(0));
     v.push(mk(0, 1, 3, Counter, w).st(0));
     // ruang makan: meja (petak T di 8,2) dikelilingi empat kursi, bufet dan lemari pajang
-    v.push(mk(0, 7, 2, Chair, w).sh(1.3));
+    v.push(mk(0, 7, 2, Chair, w).sh(-0.5));
     v.push(mk(0, 9, 2, Chair, e).sh(1.3));
     v.push(mk(0, 8, 1, Chair, n).sh(1.3));
     v.push(mk(0, 6, 1, Cabinet, n));
@@ -229,8 +238,8 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(0, 20, 3, Sofa, e));
     // lorong tengah (2 petak lebar): perabot utara dan selatan dipisah >= 2 kolom agar lorong tidak tersumbat
     v.push(mk(0, 1, 6, Cabinet, n));
-    v.push(mk(0, 5, 6, Cabinet, n));
-    v.push(mk(0, 11, 6, Cabinet, n));
+    v.push(mk(0, 6, 6, Cabinet, n));
+    v.push(mk(0, 10, 6, Cabinet, n));
     v.push(mk(0, 12, 6, Plant, n));
     v.push(mk(0, 16, 6, Cabinet, n));
     v.push(mk(0, 20, 6, Plant, n));
@@ -239,7 +248,7 @@ pub fn furniture() -> Vec<Furn> {
     // ruang tangga: rak, konsol, bangku
     v.push(mk(0, 1, 9, Shelf, n));
     v.push(mk(0, 3, 9, Cabinet, n));
-    v.push(mk(0, 6, 9, Plant, n));
+    v.push(mk(0, 4, 9, Plant, n));
     v.push(mk(0, 1, 10, Cabinet, w));
     v.push(mk(0, 6, 11, Sofa, e));
     v.push(mk(0, 6, 12, Plant, s));
@@ -255,12 +264,11 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(0, 12, 10, Shelf, w));
     v.push(mk(0, 12, 11, Sofa, w));
     v.push(mk(0, 12, 12, Plant, w));
-    v.push(mk(0, 15, 12, Shelf, e));
+    v.push(mk(0, 16, 12, Shelf, e));
     // ruang depan: rak sepatu, lemari mantel, tanaman (petak dekat pintu utama dibiarkan kosong)
-    v.push(mk(0, 17, 9, Cabinet, n));
-    v.push(mk(0, 18, 9, Plant, n));
+    v.push(mk(0, 18, 9, Cabinet, n));
     v.push(mk(0, 20, 9, Plant, n));
-    v.push(mk(0, 17, 10, Wardrobe, w));
+    v.push(mk(0, 18, 10, Wardrobe, w));
     // ================= LANTAI 2 =================
     // kamar utama: ranjang besar + dua meja samping, lemari pakaian, meja rias
     v.push(mk(1, 3, 1, Bed, n));
@@ -271,7 +279,7 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(1, 1, 2, Cabinet, w));
     v.push(mk(1, 1, 3, Cabinet, w));
     v.push(mk(1, 1, 4, Plant, w));
-    v.push(mk(1, 5, 4, Plant, s));
+    v.push(mk(1, 4, 4, Plant, s));
     // kamar mandi dalam
     v.push(mk(1, 10, 2, Bath, e));
     v.push(mk(1, 10, 4, Toilet, e));
@@ -293,8 +301,8 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(1, 18, 4, Plant, w));
     // lorong atas
     v.push(mk(1, 1, 6, Cabinet, n));
-    v.push(mk(1, 5, 6, Shelf, n));
-    v.push(mk(1, 11, 6, Cabinet, n));
+    v.push(mk(1, 6, 6, Shelf, n));
+    v.push(mk(1, 10, 6, Cabinet, n));
     v.push(mk(1, 12, 6, Plant, n));
     v.push(mk(1, 16, 6, Cabinet, n));
     v.push(mk(1, 20, 6, Plant, n));
@@ -322,14 +330,14 @@ pub fn furniture() -> Vec<Furn> {
     v.push(mk(1, 15, 9, Wardrobe, n));
     v.push(mk(1, 12, 10, Shelf, w));
     v.push(mk(1, 12, 11, Cabinet, w));
-    v.push(mk(1, 15, 10, Plant, e));
+    v.push(mk(1, 16, 10, Plant, e));
     // ruang baca
-    v.push(mk(1, 17, 9, Shelf, n));
+    v.push(mk(1, 18, 10, Shelf, w));
     v.push(mk(1, 18, 9, Shelf, n));
     v.push(mk(1, 20, 9, Shelf, n));
     v.push(mk(1, 20, 10, Sofa, e));
     v.push(mk(1, 20, 12, Plant, s));
-    v.push(mk(1, 17, 12, Plant, s));
+    v.push(mk(1, 18, 12, Plant, s));
     v
 }
 
@@ -372,8 +380,8 @@ pub static ROOMS: [RoomRect; 18] = [
     rr(0, 1, 6, 20, 7, RoomKind::Hall, 0),
     rr(0, 1, 9, 6, 12, RoomKind::Stairs, 0),
     rr(0, 8, 9, 10, 12, RoomKind::Bath, 0),
-    rr(0, 12, 9, 15, 12, RoomKind::Living, 1),
-    rr(0, 17, 9, 20, 12, RoomKind::Foyer, 0),
+    rr(0, 12, 9, 16, 12, RoomKind::Living, 1),
+    rr(0, 18, 9, 20, 12, RoomKind::Foyer, 0),
     rr(1, 1, 1, 6, 4, RoomKind::Bedroom, 0),
     rr(1, 8, 1, 10, 4, RoomKind::Bath, 0),
     rr(1, 12, 1, 16, 4, RoomKind::Bedroom, 1),
@@ -381,12 +389,12 @@ pub static ROOMS: [RoomRect; 18] = [
     rr(1, 1, 6, 20, 7, RoomKind::Hall, 0),
     rr(1, 1, 9, 6, 12, RoomKind::Stairs, 0),
     rr(1, 8, 9, 10, 12, RoomKind::Study, 0),
-    rr(1, 12, 9, 15, 12, RoomKind::Bedroom, 2),
-    rr(1, 17, 9, 20, 12, RoomKind::Study, 1),
+    rr(1, 12, 9, 16, 12, RoomKind::Bedroom, 2),
+    rr(1, 18, 9, 20, 12, RoomKind::Study, 1),
 ];
 
-pub fn room_at(f: usize, x: i32, y: i32) -> Option<&'static RoomRect> {
-    ROOMS.iter().find(|r| r.floor == f && x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1)
+pub fn room_at(f: usize, x: i32, y: i32) -> Option<RoomRect> {
+    with_plan(|p| p.rooms.iter().copied().find(|r| r.floor == f && x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1))
 }
 
 /// Gaya visual satu ruangan: warna dinding, panel bawah (kayu / keramik), plint, dan lantai.
@@ -527,7 +535,7 @@ pub const WINDOWS: [(usize, i32, i32); 30] = [
     (0, 13, 13),
     (0, 18, 13),
     (1, 1, 0),
-    (1, 5, 0),
+    (1, 4, 0),
     (1, 10, 0),
     (1, 14, 0),
     (1, 19, 0),
@@ -544,7 +552,7 @@ pub const WINDOWS: [(usize, i32, i32); 30] = [
 ];
 
 pub fn is_window(f: usize, x: i32, y: i32) -> bool {
-    WINDOWS.iter().any(|w| w.0 == f && w.1 == x && w.2 == y)
+    with_plan(|p| p.windows.iter().any(|w| w.0 == f && w.1 == x && w.2 == y))
 }
 
 /// Arah ke dalam rumah dari petak dinding luar.
@@ -588,7 +596,7 @@ impl World {
 // ---------------------------------------------------------------- pintu interior
 
 /// Petak celah dinding yang diberi daun pintu (di kedua lantai).
-pub const DOOR_TILES: [(i32, i32); 8] = [(3, 5), (8, 5), (14, 5), (19, 5), (5, 8), (9, 8), (13, 8), (19, 8)];
+pub const DOOR_TILES: [(i32, i32); 8] = [(3, 5), (8, 5), (14, 5), (19, 5), (6, 8), (9, 8), (13, 8), (19, 8)];
 
 /// Cara tuan rumah (buta) merasakan pencuri.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -608,6 +616,12 @@ pub struct Door {
     pub target: f32,
     /// arah ayun daun pintu: +1 ke selatan, -1 ke utara (menjauhi orang yang membukanya)
     pub swing: f32,
+    /// dikunci warga (tidak bisa dibuka pencuri)
+    pub locked: bool,
+    /// didobrak Bob: daun pintu terlempar, kusen tetap terbuka
+    pub broken: bool,
+    pub fly_t: f32,
+    pub fly: Vec2,
 }
 
 impl World {
@@ -650,21 +664,23 @@ impl World {
     /// Tiang pintu (dinding di kiri-kanan celah) dan daun pintu yang bergerak menjadi penghalang badan.
     pub fn door_hit(&self, f: usize, p: Vec2, r: f32) -> bool {
         let (tx, ty) = tile_of(p);
-        for dy in -1..=1 {
-            for dx in -1..=1 {
+        for dy in -2..=2 {
+            for dx in -2..=2 {
                 if self.at(f, tx + dx, ty + dy) != b'P' {
                     continue;
                 }
                 let Some(i) = self.door_idx(f, tx + dx, ty + dy) else { continue };
                 let d = &self.doors[i];
                 let c = tile_center(d.x, d.y);
-                if (p.y - c.y).abs() < TILE / 2.0 + r {
+                let ts = tile_size(d.x, d.y);
+                if (p.y - c.y).abs() < ts.y / 2.0 + r {
                     let ax = (p.x - c.x).abs();
-                    if ax + r > DOOR_HALF && ax - r < TILE / 2.0 {
+                    if ax + r > DOOR_HALF && ax - r < ts.x / 2.0 {
                         return true;
                     }
                 }
-                if seg_dist(p, d.hinge(), d.tip()) < r + 0.05 {
+                // bot menembus daun pintu yang terbuka (tidak ada penghindar rintangan); orang tetap terhalang
+                if !d.broken && !BOT_GHOST.with(|g| g.get()) && seg_dist(p, d.hinge(), d.tip()) < r + 0.05 {
                     return true;
                 }
             }
@@ -673,6 +689,9 @@ impl World {
     }
     /// Daun pintu yang berayun mendorong orang yang berdiri di jalurnya keluar (tidak terjepit).
     pub fn door_depen(&self, f: usize, p: Vec2, r: f32) -> Vec2 {
+        if BOT_GHOST.with(|g| g.get()) {
+            return p;
+        }
         let (tx, ty) = tile_of(p);
         let mut q = p;
         for dy in -1..=1 {
@@ -710,24 +729,42 @@ impl World {
     }
 }
 
+thread_local! {
+    /// Saat true, daun pintu tidak menghalangi gerak (dipakai bot).
+    pub static BOT_GHOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn draw_door(d: &Door, fog: f32, tx: Option<&tex::Tex>) {
     let gr = tx.map(|t| &t.grain);
     let pl = tx.map(|t| &t.plaster);
     let base = d.floor as f32 * FLOOR_H;
     let c = tile_center(d.x, d.y);
+    let ts = tile_size(d.x, d.y);
+    let (hw, hd) = (ts.x / 2.0, ts.y / 2.0);
     let sh = |col: Color| shade(col, fog);
     let wood = col(0.5, 0.32, 0.17);
     let wall = col(0.74, 0.70, 0.64);
     // tiang dinding di kiri dan kanan celah, dan dinding di atas pintu
-    let jw = (TILE / 2.0 - DOOR_HALF) / 2.0;
+    let jw = (hw - DOOR_HALF) / 2.0;
     for sg in [-1.0f32, 1.0] {
         let jx = c.x + sg * (DOOR_HALF + jw);
-        obox_t(vec3(jx, base + WALL_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, WALL_H / 2.0, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(wall), true, pl);
+        obox_t(vec3(jx, base + WALL_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, WALL_H / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
         // kusen kayu menempel di sisi celah
-        obox_t(vec3(c.x + sg * (DOOR_HALF - 0.02), base + 1.05, c.y), vec3(0.03, 0.0, 0.0), vec3(0.0, 1.05, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(col(0.3, 0.19, 0.1)), true, gr);
+        obox_t(vec3(c.x + sg * (DOOR_HALF - 0.02), base + 1.05, c.y), vec3(0.03, 0.0, 0.0), vec3(0.0, 1.05, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
     }
-    obox_t(vec3(c.x, base + 2.1 + (WALL_H - 2.1) / 2.0, c.y), vec3(TILE / 2.0, 0.0, 0.0), vec3(0.0, (WALL_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(wall), true, pl);
-    obox_t(vec3(c.x, base + 2.08, c.y), vec3(DOOR_HALF, 0.0, 0.0), vec3(0.0, 0.03, 0.0), vec3(0.0, 0.0, TILE / 2.0), sh(col(0.3, 0.19, 0.1)), true, gr);
+    obox_t(vec3(c.x, base + 2.1 + (WALL_H - 2.1) / 2.0, c.y), vec3(hw, 0.0, 0.0), vec3(0.0, (WALL_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
+    obox_t(vec3(c.x, base + 2.08, c.y), vec3(DOOR_HALF, 0.0, 0.0), vec3(0.0, 0.03, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
+    // pintu didobrak: daun pintu terlempar menjauh, hanya kusen yang tersisa
+    if d.broken {
+        if d.fly_t < 1.8 {
+            let t = d.fly_t;
+            let y = (base + 1.05 + 2.2 * t - 4.9 * t * t).max(base + 0.06);
+            let p = vec3(c.x + d.fly.x * t * 6.5, y, c.y + d.fly.y * t * 6.5);
+            let a = (t * 5.0).min(1.4);
+            obox(p, vec3(a.cos() * 0.55, a.sin() * 0.55, 0.0), vec3(-a.sin() * 1.0, a.cos() * 1.0, 0.0), vec3(0.0, 0.0, 0.03), sh(wood), true);
+        }
+        return;
+    }
     // daun pintu: tipis, berengsel di tiang barat, berayun ke selatan
     let hinge = d.hinge();
     let a = d.angle();
@@ -775,7 +812,7 @@ impl Lamp {
 }
 
 /// Letak lampu: (lantai, petak x, petak y, jenis). Satu lampu per ruangan, lorong tiap ~6 m.
-const LAMPS: [(usize, i32, i32, u8); 32] = [
+pub const LAMPS: [(usize, i32, i32, u8); 32] = [
     (0, 3, 2, 1),
     (0, 8, 2, 0),
     (0, 13, 2, 0),
@@ -811,7 +848,7 @@ const LAMPS: [(usize, i32, i32, u8); 32] = [
 ];
 
 pub fn lamp_list() -> Vec<Lamp> {
-    LAMPS
+    with_plan(|p| p.lamps.clone())
         .iter()
         .map(|&(f, x, y, k)| Lamp { pos: tile_center(x, y), floor: f, on: true, spark: 0.0, kind: k })
         .collect()
@@ -884,7 +921,7 @@ impl Game {
             b += LAMP_I * a * a;
         }
         // cahaya bulan samar lewat jendela
-        for &(wf, wx, wy) in WINDOWS.iter() {
+        for &(wf, wx, wy) in with_plan(|p| p.windows.clone()).iter() {
             if wf != f {
                 continue;
             }
@@ -921,8 +958,9 @@ impl Game {
 
     /// Terang dinding: dievaluasi di sisi yang menghadap kamera.
     pub fn wall_fog(&self, f: usize, ctr: Vec2, y: f32, cam: Vec3) -> f32 {
-        let h = TILE / 2.0;
-        let q = vec2(cam.x.clamp(ctr.x - h, ctr.x + h), cam.z.clamp(ctr.y - h, ctr.y + h));
+        let (tx, ty) = tile_of(ctr);
+        let h = tile_size(tx, ty) / 2.0;
+        let q = vec2(cam.x.clamp(ctr.x - h.x, ctr.x + h.x), cam.z.clamp(ctr.y - h.y, ctr.y + h.y));
         let out = (vec2(cam.x, cam.z) - q).normalize_or_zero() * 0.03;
         let v = q + out;
         self.fog_at(vec3(v.x, f as f32 * FLOOR_H + y, v.y), f, v, cam)
@@ -1032,6 +1070,15 @@ impl Game {
         let d = self.world.doors[i];
         let floor = d.floor;
         let c = tile_center(d.x, d.y);
+        if d.broken {
+            return;
+        }
+        if d.locked {
+            self.emit_noise_z(c, floor, 4, 0.0, 1.0);
+            self.sfx_at(Sfx::Lock, c, floor);
+            self.say("Pintu terkunci dari dalam!", 2.0);
+            return;
+        }
         if d.target > 0.5 {
             // tidak menutup pintu bila ada orang di ambangnya
             let near = |p: Vec2| (p.x - c.x).abs() < 0.9 && (p.y - c.y).abs() < 1.3;
@@ -1055,7 +1102,7 @@ impl Game {
     pub fn auto_open(&mut self, pos: Vec2, floor: usize) {
         let mut hit: Option<usize> = None;
         for (i, d) in self.world.doors.iter().enumerate() {
-            if d.floor == floor && d.target < 0.5 && (tile_center(d.x, d.y) - pos).length() < 1.8 {
+            if d.floor == floor && d.target < 0.5 && !d.locked && !d.broken && (tile_center(d.x, d.y) - pos).length() < 1.8 {
                 hit = Some(i);
                 break;
             }
@@ -1067,64 +1114,6 @@ impl Game {
             }
             self.world.doors[i].target = 1.0;
             self.emit_noise_z(c, f, 5, 0.0, 1.0);
-        }
-    }
-
-    // ---------- gembok pintu utama
-
-    pub fn door_spot() -> Vec2 {
-        vec2(DOOR_X, DOOR_Y)
-    }
-
-    pub fn near_door(&self, pos: Vec2, floor: usize) -> bool {
-        floor == 0 && (pos - Game::door_spot()).length() < 1.7
-    }
-
-    /// Gembok dibuka SATU per satu: tiap gembok butuh 1 kunci dan beberapa detik kerja di pintu,
-    /// dan bunyi logam terdengar oleh tuan rumah.
-    pub fn update_lock(&mut self, dt: f32) {
-        if self.locks_open >= KEYS_NEEDED {
-            self.lock_prog = 0.0;
-            return;
-        }
-        let mut worker: Option<usize> = None;
-        for (i, t) in self.thieves.iter().enumerate() {
-            if !t.alive || !self.near_door(t.pos, t.floor) {
-                continue;
-            }
-            let wants = if t.human { self.inputs[i + 1].feel && self.thief_aim(i) == Some(Aim::Lock) } else { true };
-            // hanya pencuri yang MEMBAWA kunci di tangannya yang bisa membuka gembok
-            if wants && self.keys_of(i) > 0 {
-                worker = Some(i);
-                break;
-            }
-        }
-        if worker.is_none() {
-            self.lock_prog = (self.lock_prog - dt * 1.5).max(0.0);
-            self.lock_snd = 0.0;
-            return;
-        }
-        self.lock_prog += dt;
-        self.lock_snd -= dt;
-        if self.lock_snd <= 0.0 {
-            self.lock_snd = 0.8;
-            // bunyi di petak di sisi dalam pintu agar bisa didekati tuan rumah
-            self.emit_noise_z(Game::door_spot() - vec2(1.0, 0.0), 0, 4, 0.0, 1.2);
-        }
-        if self.lock_prog >= LOCK_T {
-            self.lock_prog = 0.0;
-            if let Some(w) = worker {
-                self.consume_key(w);
-            }
-            self.locks_open += 1;
-            let (p, f) = (Game::door_spot() - vec2(0.6, 0.0), 0);
-            self.sfx_at_z(Sfx::Unlatch, p, f, 1.2);
-            if self.locks_open >= KEYS_NEEDED {
-                self.say("Semua gembok terbuka! Kabur lewat pintu!", 3.0);
-            } else {
-                let m = format!("Gembok {}/{} terbuka", self.locks_open, KEYS_NEEDED);
-                self.say(&m, 2.0);
-            }
         }
     }
 
@@ -1286,45 +1275,6 @@ impl Game {
         }
     }
 
-    // ---------- gambar
-
-    pub fn draw_padlocks(&self, cam: Vec3) {
-        let fog = self.fog_at(
-            vec3(DOOR_X - 0.3, 1.2, DOOR_Y),
-            0,
-            vec2(DOOR_X - 0.2, DOOR_Y),
-            cam,
-        );
-        let sh = |c: Color| shade(c, fog);
-        let x = DOOR_X - 0.04;
-        let iron = sh(col(0.2, 0.2, 0.22));
-        obox(vec3(x, 1.32, DOOR_Y), vec3(0.025, 0.0, 0.0), vec3(0.0, 0.045, 0.0), vec3(0.0, 0.0, 0.98), iron, true);
-        for k in 0..KEYS_NEEDED {
-            let z = DOOR_Y - 0.8 + 0.4 * k as f32;
-            let open = k < self.locks_open;
-            let working = k == self.locks_open && self.lock_prog > 0.0;
-            let jit = if working { (self.time * 55.0).sin() * 0.012 } else { 0.0 };
-            if open {
-                // gembok terbuka menggantung miring ke bawah
-                let body = sh(col(0.25, 0.55, 0.3));
-                let c = vec3(x - 0.01, 1.08, z + 0.07);
-                obox(c, vec3(0.03, 0.0, 0.0), vec3(0.0, 0.06, 0.0), vec3(0.0, 0.0, 0.05), body, true);
-                limb(c + vec3(0.0, 0.06, -0.03), vec3(x, 1.3, z - 0.03), 0.014, sh(col(0.6, 0.62, 0.65)), true);
-            } else {
-                let g = if working { 0.8 } else { 0.7 };
-                let body = sh(col(0.9, g, 0.2));
-                let c = vec3(x, 1.18, z + jit);
-                obox(c, vec3(0.03, 0.0, 0.0), vec3(0.0, 0.065, 0.0), vec3(0.0, 0.0, 0.05), body, true);
-                let steel = sh(col(0.65, 0.67, 0.7));
-                limb(c + vec3(0.0, 0.06, -0.03), c + vec3(0.0, 0.16, -0.03), 0.014, steel, true);
-                limb(c + vec3(0.0, 0.06, 0.03), c + vec3(0.0, 0.16, 0.03), 0.014, steel, true);
-                limb(c + vec3(0.0, 0.16, -0.03), c + vec3(0.0, 0.16, 0.03), 0.014, steel, true);
-                if working && (self.time * 30.0).sin() > 0.3 {
-                    draw_sphere(vec3(x - 0.04, 1.12, z), 0.015, None, Color::new(1.0, 0.8, 0.3, 1.0));
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------- gambar perabot & lampu
@@ -1619,7 +1569,7 @@ impl Game {
 // ---------------------------------------------------------------- jendela, lis dinding, karpet, pemandangan malam
 
 /// Pohon dan semak di halaman: (x, z, skala).
-const TREES: [(f32, f32, f32); 14] = [
+pub const TREES: [(f32, f32, f32); 14] = [
     (-6.0, -5.0, 1.2),
     (-8.0, 7.0, 1.0),
     (-5.0, 17.0, 1.3),
@@ -1647,13 +1597,16 @@ impl Game {
         let ctr = vec3(c.x, base, c.y);
         let wall = shade(st.wall, fg);
         let (sill, head) = (0.95f32, 2.2f32);
-        let half = TILE / 2.0;
+        let ts = tile_size(x, y);
+        // hn = setengah tebal dinding (searah n), ha = setengah panjang petak sepanjang dinding
+        let (hn, ha) = if n.x != 0.0 { (ts.x / 2.0, ts.y / 2.0) } else { (ts.y / 2.0, ts.x / 2.0) };
+        let half = hn;
         let ph = (head - sill) / 2.0;
         let up = |h: f32| vec3(0.0, h, 0.0);
-        obox_t(ctr + up(sill / 2.0), a3 * half, up(sill / 2.0), n3 * half, wall, false, tp);
-        obox_t(ctr + up((head + WALL_H) / 2.0), a3 * half, up((WALL_H - head) / 2.0), n3 * half, wall, false, tp);
+        obox_t(ctr + up(sill / 2.0), a3 * ha, up(sill / 2.0), n3 * hn, wall, false, tp);
+        obox_t(ctr + up((head + WALL_H) / 2.0), a3 * ha, up((WALL_H - head) / 2.0), n3 * hn, wall, false, tp);
         for sg in [-1.0f32, 1.0] {
-            obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * half, wall, false, tp);
+            obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * hn, wall, false, tp);
         }
         // bingkai kayu putih di sisi dalam
         let frame = shade(col(0.80, 0.78, 0.74), fg);
@@ -1693,14 +1646,16 @@ impl Game {
             let st = style_at(vf, nx, ny);
             let n3 = vec3(dx as f32, 0.0, dy as f32);
             let a3 = vec3(-(dy as f32), 0.0, dx as f32);
-            let face = vec3(c.x, base, c.y) + n3 * (TILE / 2.0);
+            let ts = tile_size(x, y);
+            let (hn, ha) = if dx != 0 { (ts.x / 2.0, ts.y / 2.0) } else { (ts.y / 2.0, ts.x / 2.0) };
+            let face = vec3(c.x, base, c.y) + n3 * hn;
             let up = |h: f32| vec3(0.0, h, 0.0);
             if let Some((wc, wh, tiled)) = st.wain {
                 let t = if tiled { tl } else { gr };
-                obox_t(face + n3 * 0.012 + up(wh / 2.0), a3 * (TILE / 2.0), up(wh / 2.0), n3 * 0.012, shade(wc, fg), false, t);
-                obox_t(face + n3 * 0.025 + up(wh), a3 * (TILE / 2.0), up(0.025), n3 * 0.025, shade(st.base, fg), false, None);
+                obox_t(face + n3 * 0.012 + up(wh / 2.0), a3 * ha, up(wh / 2.0), n3 * 0.012, shade(wc, fg), false, t);
+                obox_t(face + n3 * 0.025 + up(wh), a3 * ha, up(0.025), n3 * 0.025, shade(st.base, fg), false, None);
             }
-            obox_t(face + n3 * 0.03 + up(0.07), a3 * (TILE / 2.0), up(0.07), n3 * 0.03, shade(st.base, fg), false, None);
+            obox_t(face + n3 * 0.03 + up(0.07), a3 * ha, up(0.07), n3 * 0.03, shade(st.base, fg), false, None);
         }
     }
 
@@ -1709,7 +1664,7 @@ impl Game {
         let base = vf as f32 * FLOOR_H;
         let wv = tex::textures();
         let wv = wv.as_ref().map(|t| &t.weave);
-        for &(f, tx, ty, hx, hz, c) in RUGS.iter() {
+        for &(f, tx, ty, hx, hz, c) in with_plan(|p| p.rugs.clone()).iter() {
             if f != vf {
                 continue;
             }
@@ -1726,27 +1681,27 @@ impl Game {
             );
         }
         // karpet panjang di tengah lorong (dua petak tinggi: y 6..7, sumbu z = 14)
-        let zc = 7.0 * TILE;
+        let zc = ys(7);
         for x in 1..=20 {
-            if x == 7 || x == 14 {
+            if x == 7 {
                 continue;
             }
-            let p = vec2(x as f32 * TILE + TILE / 2.0, zc);
+            let p = vec2(tile_center(x, 6).x, zc);
             if (p - vec2(cam.x, cam.z)).length() > 16.0 {
                 continue;
             }
             let fg = self.fog_at(vec3(p.x, base + 0.03, p.y), vf, p, cam);
-            draw_cube(vec3(p.x, base + 0.012, p.y), vec3(TILE, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
+            draw_cube(vec3(p.x, base + 0.012, p.y), vec3(tile_size(x, 6).x, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
         }
     }
 
     /// Halaman di luar rumah pada malam hari: tanah, pagar, pohon, lampu jalan, bulan, dan bintang.
     pub fn draw_exterior(&self, cam: Vec3) {
-        let w = MW as f32 * TILE;
-        let d = MH as f32 * TILE;
+        let w = map_w();
+        let d = map_d();
         draw_cube(vec3(w / 2.0, -0.6, d / 2.0), vec3(w + 200.0, 1.0, d + 200.0), None, Color::new(0.04, 0.07, 0.055, 1.0));
         // jalan setapak ke pintu depan
-        draw_cube(vec3(w + 6.0, -0.09, 25.0), vec3(12.0, 0.02, 3.0), None, Color::new(0.16, 0.16, 0.17, 1.0));
+        draw_cube(vec3(w + 6.0, -0.09, door_y()), vec3(12.0, 0.02, 3.0), None, Color::new(0.16, 0.16, 0.17, 1.0));
         // pagar rendah mengelilingi halaman
         let fence = Color::new(0.09, 0.09, 0.10, 1.0);
         draw_cube(vec3(w / 2.0, 0.5, -11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
@@ -1767,7 +1722,7 @@ impl Game {
             draw_sphere(vec3(tx - 0.8 * s, 3.7 * s, tz - 0.5 * s), 1.5 * s, None, leaf);
         }
         // lampu jalan di dekat pintu depan
-        let lamp = vec3(w + 5.0, 0.0, 19.0);
+        let lamp = vec3(w + 5.0, 0.0, door_y() - 5.0);
         draw_cube(lamp + vec3(0.0, 1.9, 0.0), vec3(0.14, 3.8, 0.14), None, Color::new(0.08, 0.08, 0.09, 1.0));
         draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 0.28, None, Color::new(1.0, 0.93, 0.7, 1.0));
         draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 1.1, None, Color::new(1.0, 0.9, 0.6, 0.10));

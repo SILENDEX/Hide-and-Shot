@@ -437,8 +437,11 @@ pub fn place_frames(world: &World) -> Vec<Frame> {
                 }
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let (nx, ny) = (x + dx, y + dy);
-                    let near_stair = ny >= STAIR_Y - 1 && nx >= STAIR_X0 - 1 && nx <= STAIR_X1 + 1;
-                    if world.at(f, nx, ny) == b'.' && !near_stair {
+                    let near_stair = ny >= stair_y() - 1 && nx >= stair_x0() - 1 && nx <= stair_x1() + 1;
+                    // bingkai hanya di bagian dinding yang cukup panjang (bukan tiang sudut setebal dinding)
+                    let ts = tile_size(x, y);
+                    let along = if dx != 0 { ts.y } else { ts.x };
+                    if world.at(f, nx, ny) == b'.' && !near_stair && along >= 1.5 {
                         cand.push((x, y, dx, dy));
                     }
                 }
@@ -454,7 +457,9 @@ pub fn place_frames(world: &World) -> Vec<Frame> {
                 break;
             }
             let n = vec2(dx as f32, dy as f32);
-            let pos = tile_center(x, y) + n * (TILE / 2.0 + 0.06);
+            let ts = tile_size(x, y);
+            let half_n = if dx != 0 { ts.x } else { ts.y } / 2.0;
+            let pos = tile_center(x, y) + n * (half_n + 0.06);
             if placed.iter().any(|q| (*q - pos).length() < 4.5) {
                 continue;
             }
@@ -746,6 +751,12 @@ impl Game {
         }
         self.shards.retain(|s| s.life > 0.0);
         for d in self.world.doors.iter_mut() {
+            if d.broken {
+                d.target = 1.0;
+                d.open = 1.0;
+                d.fly_t += dt;
+                continue;
+            }
             d.open += (d.target - d.open).clamp(-dt * 1.7, dt * 1.7);
         }
         for l in self.lamps.iter_mut() {
@@ -968,7 +979,7 @@ impl Game {
                 continue;
             }
             // dinding dan pintu tidak boleh menghalangi (perabot tempat barang berada tidak dihitung)
-            let n = (fl / 0.25).ceil() as i32;
+            let n = (fl / 0.1).ceil() as i32;
             let mut blocked = false;
             for s in 1..n {
                 let q = t.pos + flat * (s as f32 / n as f32);
@@ -1000,21 +1011,6 @@ impl Game {
         } else {
             c.slot.iter().any(|s| s.is_none())
         }
-    }
-
-    /// Jumlah kunci yang sedang dibawa pencuri `ti`.
-    pub fn keys_of(&self, ti: usize) -> usize {
-        self.thieves[ti].carry.slot.iter().flatten().filter(|&&k| self.items[k].kind == Kind::Key).count()
-    }
-
-    /// Jumlah kunci yang sedang dibawa semua pencuri.
-    pub fn keys_carried(&self) -> usize {
-        (0..self.thieves.len()).map(|i| self.keys_of(i)).sum()
-    }
-
-    /// Kunci yang masih tergeletak di rumah (belum diambil, belum dipakai).
-    pub fn keys_on_map(&self) -> usize {
-        self.items.iter().filter(|it| it.kind == Kind::Key && !it.taken && !it.used && !it.broken).count()
     }
 
     /// Nilai harta (bukan kunci) yang sedang dibawa pencuri yang masih hidup.
@@ -1078,15 +1074,7 @@ impl Game {
                 c.sel = s;
             }
         }
-        if kind == Kind::Key {
-            self.keys = self.keys_carried();
-            // gemerincing kunci terdengar tuan rumah
-            self.emit_noise_z(pos, floor, 4, 0.0, z);
-            if me == Some(ti) {
-                let m = format!("Kunci diambil (bawa {}). Bawa ke pintu depan!", self.keys_of(ti));
-                self.say(&m, 2.0);
-            }
-        } else if me == Some(ti) {
+        if me == Some(ti) {
             let m = if kind.two_handed() {
                 format!("Mengangkat {} dengan dua tangan (+{})", kind.name(), kind.value())
             } else {
@@ -1094,8 +1082,7 @@ impl Game {
             };
             self.say(&m, 1.8);
         }
-        let snd = if kind == Kind::Key { Sfx::KeyJingle } else { Sfx::Pickup };
-        self.sfx_at_z(snd, pos, floor, z);
+        self.sfx_at_z(Sfx::Pickup, pos, floor, z);
         true
     }
 
@@ -1192,9 +1179,6 @@ impl Game {
         // pemain menjatuhkan dari tangan dengan fisika penuh; bot menaruh barang pelan-pelan
         let mode = if self.thieves[ti].human { Release::Drop } else { Release::Place };
         let how = self.put_down(ti, s, mode);
-        if kind == Kind::Key {
-            self.keys = self.keys_carried();
-        }
         self.thieves[ti].act_t = 0.3;
         if me == Some(ti) {
             let m = if how == Release::Place {
@@ -1213,7 +1197,6 @@ impl Game {
             self.put_down(ti, s, Release::Spill);
         }
         self.thieves[ti].carry = Carry::default();
-        self.keys = self.keys_carried();
     }
 
     /// Ganti slot yang dipegang. Tidak bisa bila kedua tangan memegang satu barang besar.
@@ -1230,33 +1213,9 @@ impl Game {
         true
     }
 
-    /// Kunci yang dipakai membuka gembok: hilang dari tangan pencuri `ti`.
-    pub fn consume_key(&mut self, ti: usize) -> bool {
-        for s in 0..2 {
-            if let Some(k) = self.thieves[ti].carry.slot[s] {
-                if self.items[k].kind == Kind::Key {
-                    self.items[k].used = true;
-                    self.thieves[ti].carry.slot[s] = None;
-                    self.keys = self.keys_carried();
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Barang apa yang mau diambil bot? Kunci diutamakan; harta hanya bila kunci sudah semua ditemukan / pintu terbuka.
+    /// Barang apa yang mau diambil bot: semua harta yang masih muat di tangan.
     pub fn bot_wants(&self, ti: usize, kind: Kind) -> bool {
-        if !self.can_take_kind(ti, kind) {
-            return false;
-        }
-        if kind == Kind::Key {
-            return self.locks_open < KEYS_NEEDED;
-        }
-        if self.keys_of(ti) > 0 && self.locks_open < KEYS_NEEDED {
-            return false;
-        }
-        self.locks_open >= KEYS_NEEDED || self.keys_on_map() == 0
+        kind != Kind::Key && self.can_take_kind(ti, kind)
     }
 
     /// Bot mengambil barang yang sedang diincarnya setelah berdiri dekat sebentar.
@@ -1292,8 +1251,10 @@ pub const EYE_H: f32 = 1.5;
 pub enum Aim {
     Item(usize),
     Door(usize),
-    /// gembok pintu utama (tombol tangan ditahan)
-    Lock,
+    /// pintu depan rumah
+    Front,
+    /// mobil pelarian (menyalakan mesin / setor harta)
+    Car,
 }
 
 impl Game {
@@ -1383,11 +1344,23 @@ impl Game {
                 s += 0.05;
             }
         }
-        if best.is_none() && self.locks_open < KEYS_NEEDED && self.near_door(t.pos, t.floor) {
-            let to = Game::door_spot() - t.pos;
+        // pintu depan: dekat dan menghadapnya
+        if best.is_none() && self.near_front(t.pos, t.floor) {
+            let to = front_center() - t.pos;
             let fwd = vec2(t.yaw.cos(), t.yaw.sin());
             if to.length() < 0.01 || to.normalize().dot(fwd) > 0.55 {
-                return Some(Aim::Lock);
+                return Some(Aim::Front);
+            }
+        }
+        // mobil: sinar pandang menembus kotak mobil dalam jangkauan
+        if best.is_none() && t.floor == 0 {
+            let mut s = 0.3;
+            while s <= CAR_REACH + 0.6 {
+                let p = eye + dir * s;
+                if p.y < 1.7 && p.y > 0.0 && car_hit(vec2(p.x, p.z), 0.15) {
+                    return Some(Aim::Car);
+                }
+                s += 0.1;
             }
         }
         best.map(|b| b.1)
@@ -1407,7 +1380,15 @@ impl Game {
                 self.toggle_door(i, p);
                 true
             }
-            Aim::Lock => false,
+            Aim::Front => {
+                self.thieves[ti].act_t = 0.45;
+                self.toggle_front();
+                true
+            }
+            Aim::Car => {
+                self.thieves[ti].act_t = 0.45;
+                self.try_start_car(ti)
+            }
         }
     }
 
@@ -1426,11 +1407,14 @@ impl Game {
                 let open = self.world.doors[i].target > 0.5;
                 Some((if open { "Tutup pintu" } else { "Buka pintu" }.to_string(), true))
             }
-            Aim::Lock => {
-                if self.keys_of(ti) > 0 {
-                    Some(("Tahan untuk membuka gembok".to_string(), true))
+            Aim::Front => Some((if self.front_is_open() { "Tutup pintu depan" } else { "Buka pintu depan" }.to_string(), true)),
+            Aim::Car => {
+                if self.car_on {
+                    Some(("Mobil menyala: naik!".to_string(), true))
+                } else if self.banked >= self.quota {
+                    Some(("Nyalakan mobil".to_string(), true))
                 } else {
-                    Some(("Gembok terkunci: butuh kunci".to_string(), false))
+                    Some((format!("Kuota belum tercapai {}/{}", self.banked, self.quota), false))
                 }
             }
         }
