@@ -1558,7 +1558,8 @@ impl Game {
             self.pitch.sin(),
             yaw.sin() * self.pitch.cos(),
         );
-        clear_background(if host_view {
+        let blind = host_view && self.host.kind == HostKind::Hunter;
+        clear_background(if blind {
             Color::new(0.0, 0.0, 0.015, 1.0)
         } else {
             // langit malam
@@ -1571,7 +1572,7 @@ impl Game {
             fovy: 1.2,
             ..Default::default()
         });
-        if host_view {
+        if blind {
             self.draw_dark(vz);
         } else {
             self.draw_lit(cam_pos, vz, View::new(cam_pos, front, 1.2, w / h.max(1.0)));
@@ -1847,7 +1848,8 @@ impl Game {
             }
         }
         let hz = elev(hs.pos, hs.floor);
-        if !hs.p.hidden && floors.contains(&floor_of_z(hz)) && view.sees(vec3(hs.pos.x, hz + 1.1, hs.pos.y), 2.0) {
+        // tubuh sendiri tidak digambar di POV tuan rumah
+        if self.role != Role::Host && !hs.p.hidden && floors.contains(&floor_of_z(hz)) && view.sees(vec3(hs.pos.x, hz + 1.1, hs.pos.y), 2.0) {
             let d = self.fog_at(vec3(hs.pos.x, hz + 1.2, hs.pos.y), hs.floor, hs.pos, cam);
             let feet = vec3(hs.pos.x, hz, hs.pos.y);
             match hs.kind {
@@ -1903,6 +1905,30 @@ impl Game {
         let ph = anim * 4.0;
         let bx = ph.sin() * 0.012 * g;
         let by = (ph * 2.0).cos().abs() * 0.014 * g;
+        if host_view && self.host.kind != HostKind::Hunter {
+            // tangan sendiri sesuai tipe tuan rumah (tanpa senapan)
+            let h = &self.host;
+            let (sleeve, skin) = match h.kind {
+                HostKind::Warga => (Color::new(0.3, 0.62, 0.45, 1.0), Color::new(0.93, 0.7, 0.58, 1.0)),
+                HostKind::Nenek => (Color::new(0.55, 0.3, 0.6, 1.0), Color::new(0.82, 0.66, 0.56, 1.0)),
+                _ => (Color::new(0.9, 0.9, 0.86, 1.0), Color::new(0.93, 0.7, 0.58, 1.0)),
+            };
+            let swing = if h.p.swing_t > 0.0 { (h.p.swing_t * 10.0).sin() * 0.3 } else { 0.0 };
+            for side in [-1.0f32, 1.0] {
+                let reach = if h.feel && side < 0.0 { 0.2 } else { 0.0 };
+                let hand = p(side * 0.24 + bx - swing * 0.5, -0.27 + by * side, 0.5 + reach);
+                limb(p(side * 0.38, -0.5, 0.05), hand, 0.045, sleeve, true);
+                obox(hand, right * 0.04, upc * 0.035, front * 0.05, skin, true);
+            }
+            if h.kind == HostKind::Nenek {
+                // sapu
+                let hand = p(0.24 + bx - swing * 0.5, -0.27 + by, 0.5);
+                let tip = p(0.1 - swing, 0.12, 1.05);
+                limb(hand - (tip - hand) * 0.3, tip, 0.018, Color::new(0.5, 0.33, 0.16, 1.0), true);
+                obox(tip, right * 0.11, upc * 0.07, front * 0.03, Color::new(0.85, 0.7, 0.3, 1.0), true);
+            }
+            return;
+        }
         let dim = if host_view { 0.4 } else { 1.0 };
         let sc = |c: Color| Color::new(c.r * dim, c.g * dim, c.b * dim, 1.0);
         let skin = sc(Color::new(0.85, 0.68, 0.55, 1.0));

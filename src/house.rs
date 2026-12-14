@@ -914,6 +914,10 @@ impl Game {
                 b += 0.13 * a * a;
             }
         }
+        // tuan rumah selain Pemburu bisa melihat: cukup terang di sekitarnya
+        if self.role == Role::Host && self.host.kind != HostKind::Hunter {
+            b += 0.45 * (1.0 - (p - cam).length() / 12.0).max(0.0);
+        }
         b.clamp(0.04, 1.0)
     }
 
