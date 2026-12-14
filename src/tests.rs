@@ -1029,6 +1029,8 @@ fn denah_acak_memenuhi_aturan_dan_terjangkau() {
 
 /// Level `level` dengan satu pencuri manusia yang diam di tempat (tidak ada input) supaya perilaku tuan rumah bisa diuji.
 fn solo_level(level: u32, seed: u32) -> Game {
+    // cari benih yang tuan rumahnya sesuai urutan lama, supaya tiap perilaku bisa diuji
+    let seed = if seed == 0 { 0 } else { (seed..).find(|&s| HostKind::for_stage(level, s) == HostKind::for_level(level)).unwrap() };
     let mut g = Game::new_level(Role::Thief, 1, level, seed);
     g.local = 1;
     g.thieves[0].human = true;
@@ -1057,9 +1059,10 @@ fn tuan_rumah_berganti_tiap_level_dan_rumah_berganti() {
     assert_eq!(kinds[4], HostKind::Hunter);
     assert!(quota_for(2) > quota_for(1) && quota_for(6) > quota_for(3));
     let g1 = Game::new_level(Role::Thief, 3, 1, 0);
-    let g2 = Game::new_level(Role::Thief, 3, 2, 11);
+    let seed_of = |k: HostKind, from: u32| (from..).find(|&s| HostKind::for_stage(1, s) == k).unwrap();
+    let g2 = Game::new_level(Role::Thief, 3, 2, seed_of(HostKind::Warga, 11));
     let m2 = g2.world.t;
-    let g3 = Game::new_level(Role::Thief, 3, 3, 12);
+    let g3 = Game::new_level(Role::Thief, 3, 3, seed_of(HostKind::Nenek, 40));
     assert_eq!(g1.host.kind, HostKind::Hunter);
     assert_eq!(g2.host.kind, HostKind::Warga);
     assert_eq!(g3.host.kind, HostKind::Nenek);
@@ -1138,7 +1141,7 @@ fn warga_menelepon_polisi_lalu_mengunci_diri() {
     }
     assert!(g.host.p.called, "warga harus menelepon polisi");
     assert!(g.host.p.police_t < 30.0 && g.host.p.police_t > 20.0);
-    // pencuri diam selama 60 detik: polisi tiba dan pencuri tertangkap
+    // pencuri diam: polisi tiba, mengejar, dan menangkapnya
     let mut locked_seen = false;
     for _ in 0..(40.0 / 0.05) as usize {
         g.update(0.05, &Input::default());
@@ -1147,7 +1150,11 @@ fn warga_menelepon_polisi_lalu_mengunci_diri() {
             break;
         }
     }
-    assert_eq!(g.state, State::HostWin, "polisi tiba setelah 30 detik");
+    for _ in 0..(40.0 / 0.05) as usize {
+        g.update(0.05, &Input::default());
+    }
+    assert_eq!(g.police.phase, COPS_IN.max(g.police.phase), "polisi sudah datang");
+    assert_eq!(g.state, State::HostWin, "pencuri yang diam tertangkap polisi");
     assert!(locked_seen, "warga mengunci diri di kamar");
     set_plan(Plan::classic());
 }
@@ -1218,5 +1225,136 @@ fn bob_bangun_karena_berisik_lalu_mendobrak_pintu_dan_membunuh() {
     let _ = (dx, dy);
     assert!(broken, "Bob mendobrak pintu yang tertutup");
     assert!(!g.thieves[0].alive, "ditabrak Bob: pencuri tewas");
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn babak_diacak_dan_semua_denah_aman_dimainkan() {
+    let mut s = 0;
+    let mut kinds = std::collections::HashSet::new();
+    let mut flipped = 0;
+    let mut fallback = 0;
+    for i in 0..600u32 {
+        let prev = s;
+        s = plan_gen::next_seed(prev).wrapping_add(i * 7919).max(1);
+        rand::srand(s as u64);
+        let g = Game::new_level(Role::Thief, 10, 1 + i % 5, s);
+        kinds.insert(g.host.kind.name());
+        if with_plan(|p| p.seed) != s {
+            fallback += 1;
+        } else {
+            plan_gen::plan_check(&plan_clone()).unwrap_or_else(|e| panic!("seed {}: {}", s, e));
+        }
+        if stair_y() == 1 {
+            flipped += 1;
+        }
+        assert_eq!(g.items.len(), LOOT.len());
+        for t in &g.thieves {
+            assert!(!hits(&g.world, 0.0, t.pos, BODY_R * 0.9), "seed {} pencuri mulai di dalam benda", s);
+        }
+    }
+    let mut p = 0;
+    for _ in 0..200 {
+        let n = plan_gen::next_seed(p);
+        assert!(p == 0 || HostKind::for_stage(1, n) != HostKind::for_stage(1, p), "tuan rumah sama dua babak berturut-turut");
+        p = n;
+    }
+    assert_eq!(kinds.len(), 4);
+    assert!(flipped > 150, "denah cermin jarang: {}", flipped);
+    assert!(fallback < 20, "terlalu sering jatuh ke denah klasik: {}", fallback);
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn bot_bisa_menang_di_denah_acak() {
+    let mut wins = 0;
+    let total = 40;
+    for i in 0..total {
+        let seed = 1000 + i * 977;
+        rand::srand(seed as u64);
+        let mut g = Game::new_level(Role::Host, 3, 1, seed);
+        g.host.human = true;
+        for _ in 0..(600.0 / 0.05) as usize {
+            g.update(0.05, &Input::default());
+            if g.state != State::Playing {
+                break;
+            }
+        }
+        if g.state == State::ThievesWin {
+            wins += 1;
+        } else {
+            println!("seed {} flip={} tuan={:?} setor {} posisi {:?}", seed, stair_y() == 1, g.host.kind, g.banked, g.thieves.iter().map(|t| (t.floor, tile_of(t.pos), t.alive)).collect::<Vec<_>>());
+        }
+    }
+    println!("menang {}/{}", wins, total);
+    assert!(wins * 10 >= total * 8, "bot sering macet: menang {}/{}", wins, total);
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn polisi_datang_bos_pergi_lalu_kembali() {
+    let mut caught = 0;
+    for k in 0..12u32 {
+        let seed = 5000 + k * 331;
+        rand::srand(seed as u64);
+        let mut g = solo_level(2, seed);
+        g.police_arrive();
+        assert_eq!(g.state, State::Playing, "polisi datang tidak langsung kalah");
+        for _ in 0..80 {
+            g.update(0.05, &Input::default());
+        }
+        assert!(g.police.away > 0.9 && !g.boss_here(), "bos harus pergi");
+        g.banked = g.quota;
+        g.thieves[0].pos = car_pos() - vec2(1.9, 0.0);
+        if g.thieves[0].alive {
+            assert!(!g.try_start_car(0), "mobil tidak ada");
+        }
+        // pencuri diam di dalam rumah: polisi harus bisa sampai dan menangkapnya
+        g.thieves[0].pos = tile_center(with_plan(|p| p.spawn[9].0), with_plan(|p| p.spawn[9].1));
+        for _ in 0..(POLICE_STAY / 0.05) as usize {
+            g.update(0.05, &Input::default());
+        }
+        if !g.thieves[0].alive {
+            caught += 1;
+        }
+    }
+    assert!(caught >= 11, "polisi sering tersesat: menangkap {}/12", caught);
+    // pencuri lolos (tidak terjangkau): polisi pergi dan bos kembali
+    rand::srand(5);
+    let mut g = solo_level(2, 77);
+    g.police_arrive();
+    g.police.t = 0.01;
+    for _ in 0..(20.0 / 0.05) as usize {
+        g.thieves[0].pos = vec2(-8.0, -8.0);
+        g.update(0.05, &Input::default());
+    }
+    assert_eq!(g.police.phase, COPS_GONE);
+    assert!(g.boss_here(), "bos harus kembali");
+    set_plan(Plan::classic());
+}
+
+#[test]
+fn dinding_luar_tertutup_rapat() {
+    for row in MAP0.iter().chain(MAP1.iter()) {
+        assert_eq!(row.len(), MW, "baris peta salah panjang: {}", row);
+    }
+    for seed in 0..200u32 {
+        if seed == 0 {
+            set_plan(Plan::classic());
+        } else {
+            plan_gen::generate(seed * 7919 + 1);
+        }
+        let w = World::new();
+        for f in 0..FLOORS {
+            for y in 0..MH as i32 {
+                for x in 0..MW as i32 {
+                    if x == 0 || y == 0 || x == MW as i32 - 1 || y == MH as i32 - 1 {
+                        let c = w.at(f, x, y);
+                        assert!(c == b'#' || c == b'X', "seed {} lantai {} bocor di ({},{})", seed, f, x, y);
+                    }
+                }
+            }
+        }
+    }
     set_plan(Plan::classic());
 }

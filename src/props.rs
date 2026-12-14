@@ -437,7 +437,7 @@ pub fn place_frames(world: &World) -> Vec<Frame> {
                 }
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     let (nx, ny) = (x + dx, y + dy);
-                    let near_stair = ny >= stair_y() - 1 && nx >= stair_x0() - 1 && nx <= stair_x1() + 1;
+                    let near_stair = (ny - stair_y()).abs() <= 1 && nx >= stair_x0() - 1 && nx <= stair_x1() + 1;
                     // bingkai hanya di bagian dinding yang cukup panjang (bukan tiang sudut setebal dinding)
                     let ts = tile_size(x, y);
                     let along = if dx != 0 { ts.y } else { ts.x };
@@ -732,7 +732,7 @@ pub fn draw_item_ex(it: &Item, fog: f32, held: bool) {
 }
 
 pub fn draw_shard(s: &Shard, fog: f32) {
-    draw_cube(s.p, vec3(s.size, s.size * 0.3, s.size * 0.7), None, shade(s.col, fog));
+    cube(s.p, vec3(s.size, s.size * 0.3, s.size * 0.7), None, shade(s.col, fog));
 }
 
 // ---------------------------------------------------------------- perilaku di dalam game
@@ -1409,7 +1409,9 @@ impl Game {
             }
             Aim::Front => Some((if self.front_is_open() { "Tutup pintu depan" } else { "Buka pintu depan" }.to_string(), true)),
             Aim::Car => {
-                if self.car_on {
+                if !self.boss_here() {
+                    Some(("Bos belum kembali".to_string(), false))
+                } else if self.car_on {
                     Some(("Mobil menyala: naik!".to_string(), true))
                 } else if self.banked >= self.quota {
                     Some(("Nyalakan mobil".to_string(), true))

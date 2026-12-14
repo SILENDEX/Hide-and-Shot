@@ -748,11 +748,11 @@ pub fn draw_door(d: &Door, fog: f32, tx: Option<&tex::Tex>) {
     let jw = (hw - DOOR_HALF) / 2.0;
     for sg in [-1.0f32, 1.0] {
         let jx = c.x + sg * (DOOR_HALF + jw);
-        obox_t(vec3(jx, base + WALL_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, WALL_H / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
+        obox_t(vec3(jx, base + FLOOR_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, FLOOR_H / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
         // kusen kayu menempel di sisi celah
         obox_t(vec3(c.x + sg * (DOOR_HALF - 0.02), base + 1.05, c.y), vec3(0.03, 0.0, 0.0), vec3(0.0, 1.05, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
     }
-    obox_t(vec3(c.x, base + 2.1 + (WALL_H - 2.1) / 2.0, c.y), vec3(hw, 0.0, 0.0), vec3(0.0, (WALL_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
+    obox_t(vec3(c.x, base + 2.1 + (FLOOR_H - 2.1) / 2.0, c.y), vec3(hw, 0.0, 0.0), vec3(0.0, (FLOOR_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
     obox_t(vec3(c.x, base + 2.08, c.y), vec3(DOOR_HALF, 0.0, 0.0), vec3(0.0, 0.03, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
     // pintu didobrak: daun pintu terlempar menjauh, hanya kusen yang tersisa
     if d.broken {
@@ -903,6 +903,50 @@ impl Game {
     /// Terang (0..1) di titik p pada lantai f. `vis` = titik di bidang peta yang dipakai untuk
     /// menguji apakah lampu terlihat (untuk dinding: titik di sisi yang menghadap kamera).
     pub fn light_at(&self, p: Vec3, f: usize, vis: Vec2, cam: Vec3) -> f32 {
+        let mut b = self.static_light(p, f, vis);
+        // kilatan moncong shotgun menerangi sekitarnya sesaat
+        if self.host.flash > 0.0 && self.host.floor == f {
+            let d = (self.host.pos - vec2(p.x, p.z)).length();
+            if d < 11.0 && los(&self.world, f, self.host.pos, vis) {
+                let a = 1.0 - d / 11.0;
+                b += 1.2 * (self.host.flash / 0.15).min(1.0) * a * a;
+            }
+        }
+        // pencuri membawa cahaya layar ponsel yang samar
+        if self.role == Role::Thief {
+            let d = (p - cam).length();
+            if d < 2.4 {
+                let a = 1.0 - d / 2.4;
+                b += 0.13 * a * a;
+            }
+        }
+        b.clamp(0.04, 1.0)
+    }
+
+    /// Cahaya lampu + bulan. Menghitungnya mahal (menelusuri garis pandang), jadi disimpan per titik
+    /// dan baru dihitung ulang bila lampu pecah atau pintu dibuka / ditutup.
+    fn static_light(&self, p: Vec3, f: usize, vis: Vec2) -> f32 {
+        let mut sig: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: bool| sig = (sig ^ (v as u64 + 1)).wrapping_mul(0x100000001b3);
+        for l in &self.lamps {
+            mix(l.on);
+        }
+        for d in &self.world.doors {
+            mix(d.open < 0.5);
+        }
+        mix(self.front_is_open());
+        let q = |v: f32| (v * 8.0).round() as i32;
+        let key = (f as u8, q(p.x), q(p.y), q(p.z), q(vis.x), q(vis.y));
+        {
+            let mut c = self.light_cache.borrow_mut();
+            if c.0 != sig || c.1.len() > 40_000 {
+                c.0 = sig;
+                c.1.clear();
+            }
+            if let Some(&v) = c.1.get(&key) {
+                return v;
+            }
+        }
         let mut b = AMBIENT;
         let fb = f as f32 * FLOOR_H;
         for l in &self.lamps {
@@ -921,34 +965,21 @@ impl Game {
             b += LAMP_I * a * a;
         }
         // cahaya bulan samar lewat jendela
-        for &(wf, wx, wy) in with_plan(|p| p.windows.clone()).iter() {
-            if wf != f {
-                continue;
+        with_plan(|pl| {
+            for &(wf, wx, wy) in pl.windows.iter() {
+                if wf != f {
+                    continue;
+                }
+                let wc = tile_center(wx, wy) + window_inward(wx, wy) * 1.3;
+                let d = (vec2(p.x, p.z) - wc).length();
+                if d < 4.5 && los(&self.world, f, wc, vis) {
+                    let a = 1.0 - d / 4.5;
+                    b += 0.09 * a * a;
+                }
             }
-            let wc = tile_center(wx, wy) + window_inward(wx, wy) * 1.3;
-            let d = (vec2(p.x, p.z) - wc).length();
-            if d < 4.5 && los(&self.world, f, wc, vis) {
-                let a = 1.0 - d / 4.5;
-                b += 0.09 * a * a;
-            }
-        }
-        // kilatan moncong shotgun menerangi sekitarnya sesaat
-        if self.host.flash > 0.0 && self.host.floor == f {
-            let d = (self.host.pos - vec2(p.x, p.z)).length();
-            if d < 11.0 && los(&self.world, f, self.host.pos, vis) {
-                let a = 1.0 - d / 11.0;
-                b += 1.2 * (self.host.flash / 0.15).min(1.0) * a * a;
-            }
-        }
-        // pencuri membawa cahaya layar ponsel yang samar
-        if self.role == Role::Thief {
-            let d = (p - cam).length();
-            if d < 2.4 {
-                let a = 1.0 - d / 2.4;
-                b += 0.13 * a * a;
-            }
-        }
-        b.clamp(0.04, 1.0)
+        });
+        self.light_cache.borrow_mut().1.insert(key, b);
+        b
     }
 
     /// Nilai "kabut" untuk `shade()` yang setara dengan terang di titik p.
@@ -1489,7 +1520,7 @@ pub fn draw_lamp(l: &Lamp, time: f32) {
         // lampu plafon datar
         let cc = vec3(l.pos.x, base + WALL_H - 0.04, l.pos.y);
         let dome = if l.on { col(0.95, 0.92, 0.82) } else { col(0.3, 0.28, 0.26) };
-        draw_cube(cc, vec3(0.55, 0.08, 0.55), None, dome);
+        cube(cc, vec3(0.55, 0.08, 0.55), None, dome);
         if l.on {
             let flick = 0.9 + 0.1 * (time * 17.0 + l.pos.x).sin();
             let bulb = cc - vec3(0.0, 0.08, 0.0);
@@ -1526,7 +1557,7 @@ pub fn draw_lamp(l: &Lamp, time: f32) {
                 draw_line_3d(bulb, e, Color::new(1.0, 0.8, 0.3, l.spark.min(1.0)));
             }
             if l.spark > 0.7 {
-                draw_sphere(bulb, 0.3, None, Color::new(1.0, 1.0, 0.8, 0.35));
+                glow(bulb, 0.3, Color::new(1.0, 1.0, 0.8, 0.35));
             }
         }
     }
@@ -1560,7 +1591,7 @@ impl Game {
             let sz = if fresh { 0.07 } else { 0.035 };
             let c = if fresh { Color::new(1.0, 1.0, 1.0, 1.0) } else { Color::new(r, g, b, 0.95) };
             let o = t.p + vec3(t.n.x, 0.0, t.n.y) * 0.015;
-            draw_cube(o, vec3(sz, sz, sz), None, c);
+            cube(o, vec3(sz, sz, sz), None, c);
             drawn += 1;
         }
     }
@@ -1604,7 +1635,7 @@ impl Game {
         let ph = (head - sill) / 2.0;
         let up = |h: f32| vec3(0.0, h, 0.0);
         obox_t(ctr + up(sill / 2.0), a3 * ha, up(sill / 2.0), n3 * hn, wall, false, tp);
-        obox_t(ctr + up((head + WALL_H) / 2.0), a3 * ha, up((WALL_H - head) / 2.0), n3 * hn, wall, false, tp);
+        obox_t(ctr + up((head + FLOOR_H) / 2.0), a3 * ha, up((FLOOR_H - head) / 2.0), n3 * hn, wall, false, tp);
         for sg in [-1.0f32, 1.0] {
             obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * hn, wall, false, tp);
         }
@@ -1669,73 +1700,75 @@ impl Game {
                 continue;
             }
             let ctr = tile_center(tx, ty);
-            if (ctr - vec2(cam.x, cam.z)).length() > 16.0 {
+            if (ctr - vec2(cam.x, cam.z)).length() > 22.0 {
                 continue;
             }
             let fg = self.fog_at(vec3(ctr.x, base + 0.03, ctr.y), vf, ctr, cam);
-            draw_cube(
+            cube(
                 vec3(ctr.x, base + 0.012, ctr.y),
                 vec3(hx * 2.0, 0.024, hz * 2.0),
                 wv,
                 shade(Color::new(c[0], c[1], c[2], 1.0), fg),
             );
         }
-        // karpet panjang di tengah lorong (dua petak tinggi: y 6..7, sumbu z = 14)
-        let zc = ys(7);
-        for x in 1..=20 {
-            if x == 7 {
-                continue;
+        // karpet panjang di tengah lorong, mengikuti lorong denah yang sedang dipakai
+        for rc in with_plan(|p| p.rooms.clone()).iter().filter(|r| r.floor == vf && r.kind == RoomKind::Hall) {
+            let zc = (ys(rc.y0 as usize) + ys(rc.y1 as usize + 1)) / 2.0;
+            for x in rc.x0..=rc.x1 {
+                if tile_size(x, rc.y0).x < 1.0 {
+                    continue;
+                }
+                let p = vec2(tile_center(x, rc.y0).x, zc);
+                if (p - vec2(cam.x, cam.z)).length() > 22.0 {
+                    continue;
+                }
+                let fg = self.fog_at(vec3(p.x, base + 0.03, p.y), vf, p, cam);
+                cube(vec3(p.x, base + 0.012, p.y), vec3(tile_size(x, rc.y0).x, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
             }
-            let p = vec2(tile_center(x, 6).x, zc);
-            if (p - vec2(cam.x, cam.z)).length() > 16.0 {
-                continue;
-            }
-            let fg = self.fog_at(vec3(p.x, base + 0.03, p.y), vf, p, cam);
-            draw_cube(vec3(p.x, base + 0.012, p.y), vec3(tile_size(x, 6).x, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
         }
     }
 
     /// Halaman di luar rumah pada malam hari: tanah, pagar, pohon, lampu jalan, bulan, dan bintang.
-    pub fn draw_exterior(&self, cam: Vec3) {
+    pub fn draw_exterior(&self, cam: Vec3, view: View) {
         let w = map_w();
         let d = map_d();
-        draw_cube(vec3(w / 2.0, -0.6, d / 2.0), vec3(w + 200.0, 1.0, d + 200.0), None, Color::new(0.04, 0.07, 0.055, 1.0));
+        cube(vec3(w / 2.0, -0.6, d / 2.0), vec3(w + 200.0, 1.0, d + 200.0), None, Color::new(0.04, 0.07, 0.055, 1.0));
         // jalan setapak ke pintu depan
-        draw_cube(vec3(w + 6.0, -0.09, door_y()), vec3(12.0, 0.02, 3.0), None, Color::new(0.16, 0.16, 0.17, 1.0));
+        cube(vec3(w + 6.0, -0.09, door_y()), vec3(12.0, 0.02, 3.0), None, Color::new(0.16, 0.16, 0.17, 1.0));
         // pagar rendah mengelilingi halaman
         let fence = Color::new(0.09, 0.09, 0.10, 1.0);
-        draw_cube(vec3(w / 2.0, 0.5, -11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
-        draw_cube(vec3(w / 2.0, 0.5, d + 11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
-        draw_cube(vec3(-12.0, 0.5, d / 2.0), vec3(0.3, 1.0, d + 22.0), None, fence);
-        draw_cube(vec3(w + 12.0, 0.5, d / 2.0 - 8.0), vec3(0.3, 1.0, d - 14.0), None, fence);
+        cube(vec3(w / 2.0, 0.5, -11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
+        cube(vec3(w / 2.0, 0.5, d + 11.0), vec3(w + 24.0, 1.0, 0.3), None, fence);
+        cube(vec3(-12.0, 0.5, d / 2.0), vec3(0.3, 1.0, d + 22.0), None, fence);
+        cube(vec3(w + 12.0, 0.5, d / 2.0 - 8.0), vec3(0.3, 1.0, d - 14.0), None, fence);
         // pohon
         let trunk = Color::new(0.06, 0.045, 0.035, 1.0);
         let leaf = Color::new(0.03, 0.08, 0.05, 1.0);
         let leaf2 = Color::new(0.04, 0.10, 0.06, 1.0);
         for &(tx, tz, s) in TREES.iter() {
-            if (vec2(tx, tz) - vec2(cam.x, cam.z)).length() > 48.0 {
+            if !view.sees(vec3(tx, 3.0 * s, tz), 3.6 * s) {
                 continue;
             }
-            draw_cube(vec3(tx, 1.6 * s, tz), vec3(0.45 * s, 3.2 * s, 0.45 * s), None, trunk);
+            cube(vec3(tx, 1.6 * s, tz), vec3(0.45 * s, 3.2 * s, 0.45 * s), None, trunk);
             draw_sphere(vec3(tx, 4.4 * s, tz), 1.9 * s, None, leaf);
             draw_sphere(vec3(tx + 0.9 * s, 3.5 * s, tz + 0.4 * s), 1.4 * s, None, leaf2);
             draw_sphere(vec3(tx - 0.8 * s, 3.7 * s, tz - 0.5 * s), 1.5 * s, None, leaf);
         }
         // lampu jalan di dekat pintu depan
         let lamp = vec3(w + 5.0, 0.0, door_y() - 5.0);
-        draw_cube(lamp + vec3(0.0, 1.9, 0.0), vec3(0.14, 3.8, 0.14), None, Color::new(0.08, 0.08, 0.09, 1.0));
+        cube(lamp + vec3(0.0, 1.9, 0.0), vec3(0.14, 3.8, 0.14), None, Color::new(0.08, 0.08, 0.09, 1.0));
         draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 0.28, None, Color::new(1.0, 0.93, 0.7, 1.0));
-        draw_sphere(lamp + vec3(0.0, 3.9, 0.0), 1.1, None, Color::new(1.0, 0.9, 0.6, 0.10));
+        glow(lamp + vec3(0.0, 3.9, 0.0), 1.1, Color::new(1.0, 0.9, 0.6, 0.10));
         // bulan dan bintang (jauh, tidak ikut bergeser saat berjalan)
         draw_sphere(vec3(-90.0, 70.0, -60.0), 7.0, None, Color::new(0.94, 0.95, 1.0, 1.0));
-        draw_sphere(vec3(-90.0, 70.0, -60.0), 11.0, None, Color::new(0.8, 0.85, 1.0, 0.07));
+        glow(vec3(-90.0, 70.0, -60.0), 11.0, Color::new(0.8, 0.85, 1.0, 0.07));
         for i in 0..70 {
             let a = hash3(i, 1, 77) * 2.0 * PI;
             let e = 0.12 + hash3(i, 2, 77) * 1.3;
             let dir = vec3(a.cos() * e.cos(), e.sin(), a.sin() * e.cos());
             let tw = 0.6 + 0.4 * (self.time * (0.8 + hash3(i, 3, 77)) + i as f32).sin();
             let sz = 0.5 + hash3(i, 4, 77) * 0.7;
-            draw_cube(cam + dir * 300.0, vec3(sz, sz, sz), None, Color::new(0.85 * tw, 0.88 * tw, 1.0 * tw, 1.0));
+            cube(cam + dir * 300.0, vec3(sz, sz, sz), None, Color::new(0.85 * tw, 0.88 * tw, 1.0 * tw, 1.0));
         }
     }
 }

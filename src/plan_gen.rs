@@ -31,7 +31,10 @@ impl Rng {
 pub fn generate(seed: u32) -> Plan {
     for attempt in 0..80u32 {
         let s = seed.wrapping_mul(2654435761).wrapping_add(attempt.wrapping_mul(40503)) | 1;
-        if let Some(p) = try_generate(s, seed) {
+        if let Some(mut p) = try_generate(s, seed) {
+            if (s >> 7) & 1 == 1 {
+                flip_ns(&mut p);
+            }
             set_plan(p.clone());
             if plan_valid(&p) {
                 return p;
@@ -41,6 +44,55 @@ pub fn generate(seed: u32) -> Plan {
     let p = Plan::classic();
     set_plan(p.clone());
     p
+}
+
+/// Benih babak berikutnya: acak, bukan nol, dan tuan rumahnya pasti berbeda dari babak sebelumnya.
+pub fn next_seed(prev: u32) -> u32 {
+    let now = (macroquad::miniquad::date::now() * 1000.0) as u64 as u32;
+    let mut s = prev.wrapping_mul(1664525).wrapping_add(1013904223) ^ now.wrapping_mul(2654435761);
+    loop {
+        if s != 0 && (prev == 0 || HostKind::for_stage(2, s) != HostKind::for_stage(2, prev)) {
+            return s;
+        }
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+    }
+}
+
+/// Cerminkan denah utara-selatan, supaya tangga, pintu depan, dan ruangan tidak selalu di sisi yang sama.
+fn flip_ns(p: &mut Plan) {
+    let last = MH as i32 - 1;
+    let fy = |y: i32| last - y;
+    for f in p.maps.iter_mut() {
+        f.reverse();
+    }
+    let mut ys = [0.0f32; MH + 1];
+    for i in 0..MH {
+        ys[i + 1] = ys[i] + (p.ys[MH - i] - p.ys[MH - 1 - i]);
+    }
+    p.ys = ys;
+    p.stair.2 = fy(p.stair.2);
+    p.door_tiles.iter_mut().for_each(|d| d.1 = fy(d.1));
+    p.windows.iter_mut().for_each(|w| w.2 = fy(w.2));
+    p.lamps.iter_mut().for_each(|l| l.2 = fy(l.2));
+    p.rugs.iter_mut().for_each(|r| r.2 = fy(r.2));
+    p.tables.iter_mut().for_each(|t| t.2 = MH - 1 - t.2);
+    for r in p.rooms.iter_mut() {
+        (r.y0, r.y1) = (fy(r.y1), fy(r.y0));
+    }
+    for u in p.furn.iter_mut() {
+        u.ty = fy(u.ty);
+        u.back.1 = -u.back.1;
+        u.off.y = -u.off.y;
+        if u.back.0 != 0 {
+            u.side = -u.side;
+        }
+    }
+    p.front.1 = fy(p.front.1);
+    p.spawn.iter_mut().for_each(|s| s.1 = fy(s.1));
+    p.host_start.2 = fy(p.host_start.2);
+    if let Some(b) = p.bed.as_mut() {
+        b.2 = fy(b.2);
+    }
 }
 
 struct Room {
@@ -236,6 +288,12 @@ fn try_generate(s: u32, seed: u32) -> Option<Plan> {
                 RoomKind::Bath
             };
             c_kinds.push(kind);
+        }
+        let movable: Vec<usize> = (0..nrooms).filter(|&i| !matches!(c_kinds[i], RoomKind::Stairs | RoomKind::Foyer)).collect();
+        let mut picked: Vec<RoomKind> = movable.iter().map(|&i| c_kinds[i]).collect();
+        r.shuffle(&mut picked);
+        for (&i, k) in movable.iter().zip(picked) {
+            c_kinds[i] = k;
         }
         for (i, rm) in rooms.iter().enumerate() {
             rects.push(RoomRect { floor: f, x0: rm.x0, y0: 1, x1: rm.x1, y1: (r1 - 1) as i32, kind: a_kinds[i], tone: r.below(3) as u8 });
@@ -514,6 +572,10 @@ pub fn plan_check(p: &Plan) -> Result<(), String> {
         if !reach(0, x, y) {
             return Err(format!("spawn ({},{}) tak terjangkau", x, y));
         }
+    }
+    let places: usize = p.furn.iter().map(|f| f.kind.slots().len()).sum::<usize>() + p.tables.len();
+    if places < 20 {
+        return Err("tempat barang kurang".into());
     }
     // ruang depan pintu depan
     if !reach(0, p.front.0 - 1, p.front.1) {

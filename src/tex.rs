@@ -2,6 +2,7 @@
 // (abu-abu terang) dan dikalikan warna objek, serta dapat disambung tanpa garis batas.
 use macroquad::prelude::*;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct Tex {
@@ -14,10 +15,10 @@ pub struct Tex {
 }
 
 thread_local! {
-    static TEX: RefCell<Option<Tex>> = RefCell::new(None);
+    static TEX: RefCell<Option<Rc<Tex>>> = RefCell::new(None);
 }
 
-pub fn textures() -> Option<Tex> {
+pub fn textures() -> Option<Rc<Tex>> {
     TEX.with(|t| t.borrow().clone())
 }
 
@@ -29,7 +30,7 @@ pub fn init() {
         weave: weave(),
         tiles: tiles(),
     };
-    TEX.with(|c| *c.borrow_mut() = Some(t));
+    TEX.with(|c| *c.borrow_mut() = Some(Rc::new(t)));
 }
 
 fn hash(x: i32, y: i32, seed: u32) -> f32 {

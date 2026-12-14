@@ -98,6 +98,8 @@ struct Peer {
     usec: u8,
     dropc: u8,
     swapc: u8,
+    /// bergabung saat stage berjalan: baru ikut bermain di stage berikutnya
+    waiting: bool,
 }
 
 #[derive(PartialEq)]
@@ -133,6 +135,12 @@ pub struct Lan {
     dropc: u8,
     swapc: u8,
     status: String,
+    /// ruang tunggu (dalam mobil): jumlah pemain, kapasitas, waktu, dan arah pandang
+    count: usize,
+    cap: usize,
+    clock: f32,
+    look: Vec2,
+    drag: Option<Vec2>,
 }
 
 impl Lan {
@@ -162,6 +170,11 @@ impl Lan {
             dropc: 0,
             swapc: 0,
             status: String::new(),
+            count: 1,
+            cap: n + 1,
+            clock: 0.0,
+            look: vec2(-PI / 2.0 - 0.5, -0.05),
+            drag: None,
         }
     }
 
@@ -183,9 +196,13 @@ impl Lan {
         let Some(sock) = self.sock.as_ref() else { return };
         let mine = if self.role == Role::Host { 0 } else { 1 };
         for (kind, data, addr) in recv(sock) {
+            let count = self.peers.len() + 1 + (kind == b'J' && self.peers.iter().all(|p| p.addr != addr)) as usize;
             let mut idx = self.peers.iter().position(|p| p.addr == addr);
             if idx.is_none() && kind == b'J' {
-                let free = (0..=self.n).find(|&i| i != mine && self.peers.iter().all(|p| p.pid != i));
+                let late = self.screen == Screen::Play;
+                // yang telat bergabung boleh melebihi jumlah pencuri awal (maksimal 10)
+                let top = if late { 10 } else { self.n };
+                let free = (0..=top).find(|&i| i != mine && self.peers.iter().all(|p| p.pid != i));
                 if let Some(pid) = free {
                     idx = Some(self.peers.len());
                     self.peers.push(Peer {
@@ -200,6 +217,7 @@ impl Lan {
                         usec: 0,
                         dropc: 0,
                         swapc: 0,
+                        waiting: late,
                     });
                 }
             }
@@ -231,14 +249,14 @@ impl Lan {
                 p.swapc = swapc;
             } else if kind == b'J' && self.screen == Screen::Lobby {
                 let mut b = packet(b'W');
-                b.push(p.pid as u8);
+                b.extend_from_slice(&[p.pid as u8, count as u8, self.n as u8 + 1]);
                 let _ = sock.send_to(&b, addr);
             }
         }
         let game = &mut self.game;
         self.peers.retain(|p| {
             let keep = p.addr.port() != 0 && p.seen.elapsed().as_secs() < 5;
-            if !keep {
+            if !keep && !p.waiting {
                 if let Some(g) = game.as_mut() {
                     g.set_human(p.pid, false);
                 }
@@ -248,10 +266,15 @@ impl Lan {
     }
 
     fn begin(&mut self, mobile: bool) {
-        self.seed = macroquad::miniquad::date::now() as u32;
+        // selalu berbeda dari stage sebelumnya (klien mengenali stage baru dari angka ini)
+        self.seed = (macroquad::miniquad::date::now() as u32).max(self.seed.wrapping_add(1));
         rand::srand(self.seed as u64);
-        let mut g = Game::new_level(self.role, self.n, self.level, self.pseed);
-        for p in &self.peers {
+        // setiap stage: denah dan tuan rumah diacak ulang
+        self.pseed = plan_gen::next_seed(self.pseed);
+        let n = self.peers.iter().map(|p| p.pid).fold(self.n, usize::max);
+        let mut g = Game::new_level(self.role, n, self.level, self.pseed);
+        for p in self.peers.iter_mut() {
+            p.waiting = false;
             g.set_human(p.pid, true);
         }
         self.game = Some(g);
@@ -261,7 +284,7 @@ impl Lan {
 
     fn host_step(&mut self, dt: f32, inp: &Input) {
         let Some(g) = self.game.as_mut() else { return };
-        for p in self.peers.iter_mut() {
+        for p in self.peers.iter_mut().filter(|p| !p.waiting) {
             g.set_human(p.pid, true);
             if let Some(y) = p.yaw {
                 if p.pid == 0 {
@@ -282,7 +305,7 @@ impl Lan {
         let mut b = packet(b'S');
         b.extend_from_slice(&self.seed.to_le_bytes());
         b.extend_from_slice(&self.tick.to_le_bytes());
-        b.push(self.n as u8);
+        b.push(g.thieves.len() as u8);
         b.extend_from_slice(&self.level.to_le_bytes());
         b.extend_from_slice(&self.pseed.to_le_bytes());
         g.write(&mut b);
@@ -290,7 +313,7 @@ impl Lan {
         if let Some(sock) = self.sock.as_ref() {
             for p in &self.peers {
                 let mut m = b.clone();
-                m.push(p.pid as u8);
+                m.extend_from_slice(&[p.pid as u8, p.waiting as u8]);
                 let _ = sock.send_to(&m, p.addr);
             }
         }
@@ -307,25 +330,31 @@ impl Lan {
             if kind == b'W' {
                 self.addr = Some(addr);
                 self.seen = Instant::now();
-                self.pid = Rd(&data).u8() as usize;
-            } else if kind == b'S' && data.len() > 10 {
+                let mut r = Rd(&data);
+                self.pid = r.u8() as usize;
+                self.count = (r.u8() as usize).max(1);
+                self.cap = (r.u8() as usize).max(self.count);
+            } else if kind == b'S' && data.len() > 20 {
                 self.addr = Some(addr);
                 self.seen = Instant::now();
-                let mut r = Rd(&data[..data.len() - 1]);
+                let mut r = Rd(&data[..data.len() - 2]);
                 let (seed, tick, n) = (r.u32(), r.u32(), r.u8() as usize);
                 let (level, pseed) = (r.u32(), r.u32());
-                let pid = (data[data.len() - 1] as usize).min(n.min(10));
+                let pid = (data[data.len() - 2] as usize).min(10);
+                let waiting = data[data.len() - 1] != 0;
                 let fresh = self.game.is_none() || seed != self.seed;
                 if !fresh && tick <= self.tick {
                     continue;
                 }
                 if fresh {
                     rand::srand(seed as u64);
-                    let role = if pid == 0 { Role::Host } else { Role::Thief };
+                    let role = if pid == 0 && !waiting { Role::Host } else { Role::Thief };
                     let mut g = Game::new_level(role, n, level, pseed);
                     self.level = level;
                     self.pseed = pseed;
-                    g.local = pid;
+                    // penonton tidak memegang kursi mana pun
+                    g.local = if waiting { 100 } else { pid.min(g.thieves.len()) };
+                    g.spectate = waiting;
                     self.game = Some(g);
                     self.pid = pid;
                     self.seed = seed;
@@ -335,7 +364,7 @@ impl Lan {
                 self.tick = tick;
                 if let Some(g) = self.game.as_mut() {
                     g.read(&mut r);
-                    if fresh {
+                    if fresh && !g.spectate {
                         self.yaw = if pid == 0 { g.host.yaw } else { g.thieves[pid - 1].yaw };
                     }
                 }
@@ -371,7 +400,9 @@ impl Lan {
         let Some(g) = self.game.as_mut() else { return };
         self.yaw += inp.look.x;
         g.pitch = (g.pitch + inp.look.y).clamp(-1.3, 1.3);
-        if self.pid == 0 {
+        if g.spectate {
+            g.pitch = 0.0;
+        } else if self.pid == 0 {
             g.host.yaw = self.yaw;
             g.host.feel = inp.feel;
         } else {
@@ -388,6 +419,8 @@ impl Lan {
         g.msg_t -= dt;
         g.time += dt;
         g.tick_fx(dt);
+        g.animate_front(dt);
+        g.update_car_away(dt);
         if g.role == Role::Host {
             g.update_touch(dt);
         }
@@ -446,7 +479,6 @@ impl Lan {
                 let won = self.game.as_ref().map_or(false, |g| g.state == State::ThievesWin);
                 if won {
                     self.level += 1;
-                    self.pseed = self.pseed.wrapping_mul(1664525).wrapping_add(1013904223 ^ self.level);
                 }
                 self.begin(mobile);
                 return false;
@@ -464,34 +496,62 @@ impl Lan {
             self.search();
         }
         let (w, h) = (screen_width(), screen_height());
+        let in_car = self.screen == Screen::Lobby || (self.screen == Screen::Search && self.addr.is_some());
+        let button = |r: Rect, t: &str| {
+            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.5, 0.1, 0.1, 0.92));
+            text_c(t, r.x + r.w / 2.0, r.y + r.h * 0.68, r.h * 0.5, WHITE);
+        };
+        let tap = tap_pos();
+        let hit = |r: Rect| tap.map_or(false, |p| r.contains(p));
+        if in_car {
+            // geser layar / tahan klik untuk melihat sekeliling
+            let m = Vec2::from(mouse_position());
+            let held = is_mouse_button_down(MouseButton::Left);
+            if let (true, Some(last)) = (held, self.drag) {
+                let d = (m - last) / h.max(1.0) * 2.5;
+                self.look = vec2(self.look.x - d.x, (self.look.y + d.y).clamp(-0.6, 0.6));
+            }
+            self.drag = held.then_some(m);
+            self.clock += dt;
+            if self.server {
+                self.count = self.peers.len() + 1;
+                self.cap = (self.n + 1).max(self.count);
+            }
+            draw_lobby(self.clock, self.look.x, self.look.y, self.count.saturating_sub(1));
+            let ip = if self.server { local_ip().map_or("  (IP -)".to_string(), |i| format!("  (IP {})", i)) } else { String::new() };
+            text_c(&format!("Pemain: {}/{}{}", self.count, self.cap, ip), w / 2.0, h * 0.08, h * 0.05, WHITE);
+            let line = if self.server { "Menunggu pemain lain... tekan MULAI bila siap" } else { "Menunggu pembuat game menekan MULAI..." };
+            text_c(line, w / 2.0, h * 0.14, h * 0.035, LIGHTGRAY);
+            let back = Rect::new(w * 0.03, h * 0.86, w * 0.22, h * 0.1);
+            let go = Rect::new(w * 0.75, h * 0.86, w * 0.22, h * 0.1);
+            button(back, "KEMBALI");
+            if self.server {
+                button(go, "MULAI");
+            }
+            if hit(back) || is_key_pressed(KeyCode::Escape) {
+                self.leave(mobile);
+                return true;
+            }
+            if self.server && (hit(go) || is_key_pressed(KeyCode::Enter)) {
+                self.begin(mobile);
+            }
+            return false;
+        }
         clear_background(Color::new(0.03, 0.03, 0.06, 1.0));
         text_c("MAIN LAN", w / 2.0, h * 0.18, h * 0.1, RED);
         let bw = (w * 0.7).min(640.0);
         let rect = |y: f32| Rect::new(w / 2.0 - bw / 2.0, h * y, bw, h * 0.11);
-        let button = |r: Rect, t: &str| {
-            draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.5, 0.1, 0.1, 1.0));
-            text_c(t, r.x + r.w / 2.0, r.y + r.h * 0.68, r.h * 0.55, WHITE);
-        };
         let (a, b, back) = (rect(0.42), rect(0.57), rect(0.76));
-        let line = match self.screen {
-            Screen::Choose => {
-                button(a, "BUAT GAME");
-                button(b, "GABUNG");
-                "Semua perangkat harus di WiFi / hotspot yang sama".to_string()
-            }
-            Screen::Lobby => {
-                button(b, "MULAI");
-                let ip = local_ip().map_or("-".to_string(), |i| i.to_string());
-                format!("Pemain: {}/{}  (IP {})", self.peers.len() + 1, self.n + 1, ip)
-            }
-            _ if self.addr.is_some() => "Terhubung! Menunggu pembuat game menekan MULAI...".to_string(),
-            _ => "Mencari game di jaringan...".to_string(),
+        let line = if self.screen == Screen::Choose {
+            button(a, "BUAT GAME");
+            button(b, "GABUNG");
+            "Semua perangkat harus di WiFi / hotspot yang sama"
+        } else {
+            "Mencari game di jaringan..."
         };
-        text_c(&line, w / 2.0, h * 0.32, h * 0.04, LIGHTGRAY);
+        text_c(line, w / 2.0, h * 0.32, h * 0.04, LIGHTGRAY);
         text_c(&self.status, w / 2.0, h * 0.94, h * 0.035, ORANGE);
         button(back, "KEMBALI");
-        let tap = tap_pos();
-        let hit = |r: Rect| tap.map_or(false, |p| r.contains(p));
         if hit(back) || is_key_pressed(KeyCode::Escape) {
             self.leave(mobile);
             return true;
@@ -500,8 +560,6 @@ impl Lan {
             self.start(true);
         } else if self.screen == Screen::Choose && hit(b) {
             self.start(false);
-        } else if self.screen == Screen::Lobby && (hit(b) || is_key_pressed(KeyCode::Enter)) {
-            self.begin(mobile);
         }
         false
     }
@@ -580,6 +638,14 @@ impl Game {
         b.push((p.phone_t * 50.0).clamp(0.0, 255.0) as u8);
         b.push((p.noise_acc * 200.0).clamp(0.0, 255.0) as u8);
         b.push((p.swing_t * 100.0).clamp(0.0, 255.0) as u8);
+        let po = &self.police;
+        b.push(po.phase);
+        b.push(po.t.clamp(0.0, 255.0).ceil() as u8);
+        b.push(po.cops.len() as u8);
+        for c in &po.cops {
+            pf(b, &[c.pos.x, c.pos.y, c.yaw, c.anim]);
+            b.push(c.floor as u8);
+        }
     }
 
     fn read(&mut self, r: &mut Rd) {
@@ -748,6 +814,16 @@ impl Game {
         p.phone_t = phone;
         p.noise_acc = noise;
         p.swing_t = swing;
+        self.police.phase = r.u8();
+        self.police.t = r.u8() as f32;
+        let nc = (r.u8() as usize).min(4);
+        self.police.cops.resize(nc, Cop::new(Vec2::ZERO));
+        for c in self.police.cops.iter_mut() {
+            c.pos = r.v();
+            c.yaw = r.f();
+            c.anim = r.f();
+            c.floor = r.floor();
+        }
         let _ = was_asleep;
         if kills > self.kills {
             self.say("Pencuri tertembak!", 2.0);
@@ -799,4 +875,87 @@ mod tests {
         assert_eq!(c.banked, 1700);
         assert!(c.car_on && (c.car_t - 1.1).abs() < 0.02);
     }
+
+    fn pump(host: &mut Lan, cli: &mut Lan) {
+        for _ in 0..4 {
+            cli.sent = Instant::now() - std::time::Duration::from_secs(1);
+            if cli.screen != Screen::Play {
+                cli.search();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            host.serve();
+            if host.screen == Screen::Play {
+                host.host_step(1.0 / 60.0, &Input::default());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            cli.listen(true);
+            if cli.screen == Screen::Play {
+                cli.client_step(1.0 / 60.0, &Input::default());
+            }
+        }
+    }
+
+    #[test]
+    fn telat_bergabung_menonton_lalu_hidup_di_stage_berikutnya() {
+        for server_role in [Role::Host, Role::Thief] {
+            let mut host = Lan::new(server_role, 2);
+            host.sock = Some(open(0).unwrap());
+            host.server = true;
+            host.screen = Screen::Lobby;
+            let port = host.sock.as_ref().unwrap().local_addr().unwrap().port();
+            let join = || {
+                let mut c = Lan::new(Role::Thief, 2);
+                c.sock = Some(open(0).unwrap());
+                c.screen = Screen::Search;
+                c.addr = Some(SocketAddr::from(([127, 0, 0, 1], port)));
+                c
+            };
+            let mut early = join();
+            pump(&mut host, &mut early);
+            assert_eq!((early.count, early.cap), (2, 3));
+            host.begin(true);
+            let first = host.pseed;
+            pump(&mut host, &mut early);
+            assert!(early.game.as_ref().map_or(false, |g| !g.spectate));
+
+            let mut a = join();
+            pump(&mut host, &mut a);
+            let mut b = join();
+            pump(&mut host, &mut b);
+            for c in [&a, &b] {
+                let g = c.game.as_ref().expect("yang telat harus menerima snapshot");
+                assert!(g.spectate, "yang telat bergabung harus menonton");
+                g.view_thief();
+            }
+            assert!(host.peers.iter().filter(|p| p.waiting).count() == 2);
+
+            host.begin(true);
+            assert_ne!(first, host.pseed);
+            pump(&mut host, &mut a);
+            pump(&mut host, &mut b);
+            for c in [&a, &b] {
+                let g = c.game.as_ref().unwrap();
+                assert!(!g.spectate, "stage berikutnya harus hidup");
+                assert!(g.local == 0 || g.thieves[g.local - 1].alive);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_sepuluh_pencuri_dan_polisi_muat() {
+        rand::srand(5);
+        let mut g = Game::new(Role::Thief, 10);
+        g.police_arrive();
+        for _ in 0..240 {
+            g.update_police(1.0 / 30.0);
+        }
+        for i in 0..30 {
+            g.emit_noise(vec2(3.0 + i as f32 * 0.1, 5.0), 0, 2, 0.0);
+        }
+        g.events = vec![(Sfx::Shot, vec2(1.0, 1.0), 0, 0.0, 1.0); 20];
+        let mut buf = Vec::new();
+        g.write(&mut buf);
+        assert!(buf.len() + 24 < 1472, "paket terlalu besar: {}", buf.len());
+    }
+
 }

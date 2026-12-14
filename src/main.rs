@@ -8,8 +8,11 @@ use std::collections::{HashSet, VecDeque};
 use std::f32::consts::PI;
 
 mod audio;
+mod boss;
 mod flow;
+mod police;
 mod hosts;
+mod lobby;
 mod plan;
 mod plan_gen;
 mod samples;
@@ -17,14 +20,19 @@ mod house;
 mod net;
 mod tex;
 mod props;
+mod render;
 #[cfg(test)]
 mod tests;
 
 use house::*;
+use lobby::*;
+use boss::*;
 use flow::*;
+use police::*;
 use hosts::*;
 use plan::*;
 use props::*;
+use render::*;
 
 /// Lebar petak ruangan (meter). Kolom/baris yang berisi dinding hanya setebal `THIN`.
 const TILE: f32 = 2.0;
@@ -52,7 +60,7 @@ const MAP0: [&str; MH] = [
     "#....#.....#.....#...#",
     "###.####.#####.####.##",
     "#......#.............#",
-    "#.....................#",
+    "#....................#",
     "######.##.###.#####.##",
     "#......#...#.....#...#",
     "#......#...#.....#...#",
@@ -69,7 +77,7 @@ const MAP1: [&str; MH] = [
     "#......#...#.....#...#",
     "###.####.#####.####.##",
     "#......#.............#",
-    "#.....................#",
+    "#....................#",
     "######.##.###.#####.##",
     "#......#...#.....#...#",
     "#......#...#.....#...#",
@@ -494,6 +502,9 @@ struct Thief {
     side_t: f32,
     /// niat bot: 0 mencari harta, 1 mengantar harta ke mobil, 2 menunggu / menyalakan mobil
     mode: u8,
+    /// barang yang sedang didekati, berapa lama sudah di dekatnya, dan barang yang menyerah diambil
+    chase: (usize, f32),
+    skip: Vec<usize>,
 }
 struct Host {
     pos: Vec2,
@@ -591,7 +602,14 @@ struct Game {
     touch_cd: f32,
     /// kotak 12 cm yang sudah punya titik rabaan (agar titik tidak menumpuk)
     touch_set: HashSet<(i32, i32, i32)>,
+    /// cahaya diam yang sudah dihitung (tanda keadaan lampu/pintu, nilai per titik)
+    light_cache: std::cell::RefCell<(u64, LightMap)>,
+    police: Police,
+    /// pemain LAN yang telat bergabung: tewas (hanya menonton) sampai stage berikutnya
+    spectate: bool,
 }
+
+type LightMap = std::collections::HashMap<(u8, i32, i32, i32, i32, i32), f32>;
 
 impl Game {
     fn new(role: Role, n: usize) -> Game {
@@ -600,7 +618,7 @@ impl Game {
 
     /// Misi baru: level 1 memakai denah rancangan tangan, level berikutnya denah acak dari `seed`.
     fn new_level(role: Role, n: usize, level: u32, seed: u32) -> Game {
-        if level <= 1 {
+        if level <= 1 && seed == 0 {
             set_plan(Plan::classic());
         } else {
             plan_gen::generate(seed);
@@ -649,6 +667,11 @@ impl Game {
         for (k, &kind) in LOOT.iter().enumerate() {
             let yaw = rand::gen_range(0.0f32, 2.0 * PI);
             let fl = k % 2;
+            if slots.is_empty() {
+                // cadangan: denah yang sempit tidak boleh membuat game macet
+                let (f, x, y) = random_free_tile(&world).unwrap_or((0, spawn_tiles[0].0, spawn_tiles[0].1));
+                slots.push((f, tile_center(x, y), 0.0, false));
+            }
             let idx = slots.iter().position(|t| t.0 == fl).unwrap_or(0);
             let (f, p, z, _) = slots.remove(idx);
             items.push(Item::new(kind, p, f, z, yaw));
@@ -685,6 +708,8 @@ impl Game {
                 side: Vec2::ZERO,
                 side_t: 0.0,
                 mode: 0,
+                chase: (usize::MAX, 0.0),
+                skip: Vec::new(),
             });
         }
         let host = Host {
@@ -705,10 +730,10 @@ impl Game {
             anim: 0.0,
             gait: 0.0,
             pitch: 0.0,
-            kind: HostKind::for_level(level),
+            kind: HostKind::for_stage(level, seed),
             p: Persona::default(),
         };
-        let hk = HostKind::for_level(level);
+        let hk = HostKind::for_stage(level, seed);
         let msg = if role == Role::Host {
             match hk {
                 HostKind::Hunter => "Dengarkan langkah mereka. Tembak siluet merah!".to_string(),
@@ -759,6 +784,9 @@ impl Game {
             touches: Vec::new(),
             touch_cd: 0.0,
             touch_set: HashSet::new(),
+            light_cache: Default::default(),
+            police: Police::default(),
+            spectate: false,
         };
         g.setup_host();
         g
@@ -766,7 +794,7 @@ impl Game {
 
     fn view_thief(&self) -> usize {
         let me = self.local.saturating_sub(1);
-        if self.thieves[me].alive {
+        if self.thieves.get(me).map_or(false, |t| t.alive) {
             me
         } else {
             self.thieves.iter().position(|t| t.alive).unwrap_or(0)
@@ -892,6 +920,7 @@ impl Game {
             let thief_inp = self.inputs[i + 1];
             self.update_thief(i, dt, &thief_inp);
         }
+        self.update_police(dt);
         self.separate_bodies();
         self.update_props(dt);
         self.update_pickups(dt);
@@ -929,6 +958,19 @@ impl Game {
                     let d = pb - pa;
                     let len = d.length();
                     if len >= MIN_D {
+                        continue;
+                    }
+                    // dua bot yang berpapasan di celah pintu boleh saling lewat, supaya tidak saling mengunci
+                    let bot = |i: usize| i > 0 && !self.thieves[i - 1].human;
+                    let gap = |p: Vec2| {
+                        let (x, y) = tile_of(p);
+                        (-1..=1).any(|o| {
+                            let v = tile_size(x, y + o).y < 0.5 && self.world.walkable(fa, x, y + o);
+                            let h = tile_size(x + o, y).x < 0.5 && self.world.walkable(fa, x + o, y);
+                            v || h || matches!(self.world.at(fa, x, y + o), b'P')
+                        })
+                    };
+                    if bot(a) && bot(b) && (gap(pa) || gap(pb)) && self.thieves[a - 1].vel.dot(self.thieves[b - 1].vel) < 0.0 {
                         continue;
                     }
                     let nrm = if len > 1e-4 { d / len } else { vec2(1.0, 0.0) };
@@ -1194,6 +1236,11 @@ impl Game {
         let door_in = tile_center(front.0 - 1, front.1);
         let door_out = vec2(map_w() + 1.2, door_y());
         let car_side = car_pos() - vec2(1.9, 0.0);
+        if self.police.active() {
+            if let Some(d) = self.flee_from_cops(pos, fl) {
+                return (d, true);
+            }
+        }
         // mobil siap dan bot dekat mobil: nyalakan
         if self.banked >= self.quota && !self.car_on && (pos - car_pos()).length() < CAR_REACH + 1.0 {
             self.try_start_car(i);
@@ -1206,9 +1253,9 @@ impl Game {
             let carried: u32 = carry.slot.iter().flatten().map(|&k| self.items[k].kind.value()).sum::<u32>() / if carry.two { 2 } else { 1 };
             let carried = if carry.two { self.items[carry.slot[0].unwrap_or(0)].kind.value() } else { carried };
             let need = self.quota.saturating_sub(self.banked);
-            let mut best: Option<(f32, usize, i32, i32, Vec2)> = None;
+            let mut cands: Vec<(f32, usize, i32, i32, Vec2, usize)> = Vec::new();
             for (k, it) in self.items.iter().enumerate() {
-                if it.taken || it.broken || it.used || !self.bot_wants(i, it.kind) {
+                if it.taken || it.broken || it.used || !self.bot_wants(i, it.kind) || self.thieves[i].skip.contains(&k) {
                     continue;
                 }
                 let floor_pen = if it.floor != fl { 10.0 } else { 0.0 };
@@ -1219,10 +1266,13 @@ impl Game {
                 }
                 s -= it.kind.value() as f32 * 0.0012;
                 let (x, y) = tile_of(it.pos);
-                if best.map_or(true, |b| s < b.0) {
-                    best = Some((s, it.floor, x, y, it.pos));
-                }
+                cands.push((s, it.floor, x, y, it.pos, k));
             }
+            // ambil sasaran terbaik yang benar-benar ada jalannya (barang di balik perabot bisa tak terjangkau)
+            cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (bx, by) = tile_of(pos);
+            let free = !is_stair(bx, by) && self.world.walkable(fl, bx, by);
+            let best = cands.into_iter().find(|c| !free || dist_field(&self.world, c.1, c.2, c.3)[nid(fl, bx, by)] >= 0);
             let n = carry.count();
             let mode = if self.car_on {
                 2
@@ -1236,8 +1286,24 @@ impl Game {
                 0
             };
             self.thieves[i].mode = mode;
+            // sudah lama di dekat sasaran tapi tak terambil (terhalang perabot): cari yang lain
+            match best {
+                Some((_, f, _, _, p, k)) if mode == 0 => {
+                    let t = &mut self.thieves[i];
+                    if t.chase.0 != k {
+                        t.chase = (k, 0.0);
+                    } else if f == fl && (p - pos).length() < 3.0 {
+                        t.chase.1 += 0.7;
+                        if t.chase.1 > 6.0 {
+                            t.skip.push(k);
+                        }
+                    }
+                }
+                None => self.thieves[i].skip.clear(),
+                _ => {}
+            }
             let (gf, gx, gy, gp) = match (mode, best) {
-                (0, Some((_, f, x, y, p))) => (f, x, y, p),
+                (0, Some((_, f, x, y, p, _))) => (f, x, y, p),
                 _ => (0usize, front.0 - 1, front.1, door_in),
             };
             self.thieves[i].target = gp;
@@ -1247,6 +1313,10 @@ impl Game {
         let run = self.host.floor == fl && !out && (self.host.pos - pos).length() < 9.0;
         let mode = self.thieves[i].mode;
         let mut dir = Vec2::ZERO;
+        // ---- bos sedang pergi: jangan menunggu di halaman, sembunyi dulu di dalam
+        if mode != 0 && !self.boss_here() {
+            return if out { ((front_center() - pos).normalize_or_zero(), true) } else { (Vec2::ZERO, false) };
+        }
         // ---- di halaman: langsung ke mobil, atau kembali ke pintu depan untuk mengambil harta lagi
         if out {
             let goal = if mode == 0 { if pos.x > door_out.x + 0.3 { door_out } else { front_center() } } else { car_side };
@@ -1482,9 +1552,10 @@ impl Game {
         if host_view {
             self.draw_dark(vz);
         } else {
-            self.draw_lit(cam_pos, vz);
+            self.draw_lit(cam_pos, vz, View::new(cam_pos, front, 1.2, w / h.max(1.0)));
         }
         self.draw_viewmodel(cam_pos, front, host_view);
+        flush();
         set_default_camera();
         self.draw_hud(w, h, mobile, ts, floor_of_z(vz));
     }
@@ -1495,7 +1566,7 @@ impl Game {
         let (sy0, sy1) = (ys(stair_y() as usize), ys(stair_y() as usize + 1));
         let ctr_x = (sx0 + sx1) / 2.0;
         let cy = (sy0 + sy1) / 2.0;
-        if ((ctr_x - cam.x).powi(2) + (cy - cam.z).powi(2)).sqrt() > if wires { 3.0 } else { 14.0 } {
+        if wires && ((ctr_x - cam.x).powi(2) + (cy - cam.z).powi(2)).sqrt() > 3.0 {
             return;
         }
         let tx = tex::textures();
@@ -1517,36 +1588,38 @@ impl Game {
                 let d = self.fog_at(pt, 0, v2, cam).min(self.fog_at(pt, 1, v2, cam));
                 let k = if i % 2 == 0 { 1.0 } else { 0.88 };
                 let c = Color::new(tint.r * k, tint.g * k, tint.b * k, 1.0);
-                draw_cube(p, sz, tx.as_ref().map(|t| &t.grain), shade(c, d));
+                cube(p, sz, tx.as_ref().map(|t| &t.grain), shade(c, d));
             }
         }
         if !wires {
             // pegangan tangga di sisi utara + pagar lubang di lantai 2
             let rail = shade(Color::new(0.35, 0.2, 0.08, 1.0), 6.0);
-            let y0 = sy0 + 0.05;
+            // denah yang dicerminkan menaruh tangga menempel dinding utara
+            let flip = stair_y() == 1;
+            let (y0, y1) = if flip { (sy1 - 0.05, sy0) } else { (sy0 + 0.05, sy1) };
             let xe = sx1;
             limb(vec3(xs, 0.95, y0), vec3(xe, FLOOR_H + 0.95, y0), 0.07, rail, true);
             limb(vec3(xs, FLOOR_H + 0.95, y0), vec3(xe, FLOOR_H + 0.95, y0), 0.07, rail, true);
-            limb(vec3(xs, FLOOR_H + 0.95, y0), vec3(xs, FLOOR_H + 0.95, sy1), 0.07, rail, true);
+            limb(vec3(xs, FLOOR_H + 0.95, y0), vec3(xs, FLOOR_H + 0.95, y1), 0.07, rail, true);
             for k in 0..4 {
                 let x = xs + k as f32 * (xe - xs) / 3.0;
                 limb(vec3(x, FLOOR_H, y0), vec3(x, FLOOR_H + 0.95, y0), 0.05, rail, true);
             }
-            limb(vec3(xs, FLOOR_H, sy1), vec3(xs, FLOOR_H + 0.95, sy1), 0.05, rail, true);
+            limb(vec3(xs, FLOOR_H, y1), vec3(xs, FLOOR_H + 0.95, y1), 0.05, rail, true);
         }
     }
 
-    fn draw_lit(&self, cam: Vec3, vz: f32) {
+    fn draw_lit(&self, cam: Vec3, vz: f32, view: View) {
         // lantai lain tetap digambar bila dekat lubang tangga (tidak lenyap saat naik/turun)
         let mut floors = floors_for(vz);
         let cur_f = floors[0];
+        let out = outside(vec2(cam.x, cam.z));
         if floors.len() == 1 {
             let sc = vec2((xs(stair_x0() as usize) + xs(stair_x1() as usize + 1)) / 2.0, (ys(stair_y() as usize) + ys(stair_y() as usize + 1)) / 2.0);
-            if sc.distance(vec2(cam.x, cam.z)) < 16.0 {
+            if out || sc.distance(vec2(cam.x, cam.z)) < 16.0 {
                 floors.push(1 - cur_f);
             }
         }
-        let (cx, cy) = tile_of(vec2(cam.x, cam.z));
         NEAR_LAMPS.with(|l| {
             let mut l = l.borrow_mut();
             l.clear();
@@ -1563,27 +1636,30 @@ impl Game {
         let tp = tx.as_ref().map(|t| &t.plaster);
         let tg_ = tx.as_ref().map(|t| &t.grain);
         // pemandangan luar (langit, bulan, pohon) terlihat lewat jendela
-        self.draw_exterior(cam);
+        self.draw_exterior(cam, view);
         self.draw_car(cam);
         self.draw_front_door(cam);
         for &vf in &floors {
             let base = vf as f32 * FLOOR_H;
-            let rr = if vf == cur_f { 7 } else { 5 };
-            for dy in -rr..=rr {
-                for dx in -rr..=rr {
-                    let x = cx + dx;
-                    let y = cy + dy;
-                    if x < 0 || y < 0 || x >= MW as i32 || y >= MH as i32 {
+            for y in 0..MH as i32 {
+                for x in 0..MW as i32 {
+                    // dari halaman, lantai lain cukup tembok luarnya
+                    if out && vf != cur_f && x > 0 && y > 0 && x < MW as i32 - 1 && y < MH as i32 - 1 {
                         continue;
                     }
                     let c = self.world.at(vf, x, y);
                     let ctr = tile_center(x, y);
+                    let sz = tile_size(x, y);
+                    let radius = 0.5 * (sz.x * sz.x + sz.y * sz.y + FLOOR_H * FLOOR_H).sqrt();
+                    if !view.sees(vec3(ctr.x, base + FLOOR_H / 2.0, ctr.y), radius) {
+                        continue;
+                    }
                     let hole = is_stair(x, y);
                     match c {
                         b'#' => {
                             let fg = self.wall_fog(vf, ctr, 1.5, cam);
-                            let p = vec3(ctr.x, base + WALL_H / 2.0, ctr.y);
-                            let s = vec3(tile_size(x, y).x, WALL_H, tile_size(x, y).y);
+                            let p = vec3(ctr.x, base + FLOOR_H / 2.0, ctr.y);
+                            let s = vec3(tile_size(x, y).x, FLOOR_H, tile_size(x, y).y);
                             // ruangan di sisi yang menghadap kamera menentukan warna dinding
                             let mut nearest: Option<(f32, i32, i32)> = None;
                             for (ddx, ddy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -1606,18 +1682,18 @@ impl Game {
                             if is_window(vf, x, y) {
                                 self.draw_window(vf, x, y, fg, &st, tp);
                             } else {
-                                draw_cube(p, s, tp, shade(st.wall, fg));
-                                if dx.abs() <= 4 && dy.abs() <= 4 {
-                                    self.draw_wall_trim(vf, x, y, fg, tx.as_ref());
+                                cube(p, s, tp, shade(st.wall, fg));
+                                if (ctr - vec2(cam.x, cam.z)).length() < 14.0 {
+                                    self.draw_wall_trim(vf, x, y, fg, tx.as_deref());
                                 }
                             }
                         }
                         b'X' => {
                             let fg = self.wall_fog(vf, ctr, 1.5, cam);
-                            let p = vec3(ctr.x, base + WALL_H / 2.0, ctr.y);
-                            let s = vec3(tile_size(x, y).x, WALL_H, tile_size(x, y).y);
+                            let p = vec3(ctr.x, base + FLOOR_H / 2.0, ctr.y);
+                            let s = vec3(tile_size(x, y).x, FLOOR_H, tile_size(x, y).y);
                             let col = Color::new(0.38, 0.2, 0.08, 1.0);
-                            draw_cube(p, s, tg_, shade(col, fg));
+                            cube(p, s, tg_, shade(col, fg));
                         }
                         _ => {
                             // lantai dan langit-langit (tidak digambar di atas lubang tangga)
@@ -1630,13 +1706,13 @@ impl Game {
                                 } else {
                                     tx.as_ref().map(|t| &t.planks[((x * 7 + y * 13) % 3) as usize])
                                 };
-                                draw_cube(vec3(ctr.x, base - 0.05, ctr.y), vec3(tile_size(x, y).x, 0.1, tile_size(x, y).y), ftex, shade(fc, fg));
+                                cube(vec3(ctr.x, base - 0.05, ctr.y), vec3(tile_size(x, y).x, 0.1, tile_size(x, y).y), ftex, shade(fc, fg));
                             }
                             if !hole || vf == 1 {
                                 let cg = self.fog_at(vec3(ctr.x, base + WALL_H - 0.05, ctr.y), vf, ctr, cam);
-                                draw_cube(
-                                    vec3(ctr.x, base + WALL_H + 0.06, ctr.y),
-                                    vec3(tile_size(x, y).x, 0.1, tile_size(x, y).y),
+                                cube(
+                                    vec3(ctr.x, base + WALL_H + 0.1, ctr.y),
+                                    vec3(tile_size(x, y).x, 0.2, tile_size(x, y).y),
                                     tp,
                                     shade(Color::new(0.80, 0.78, 0.74, 1.0), cg),
                                 );
@@ -1644,29 +1720,33 @@ impl Game {
                             if c == b'P' {
                                 if let Some(i) = self.world.door_idx(vf, x, y) {
                                     let dg = self.wall_fog(vf, ctr, 1.3, cam);
-                                    draw_door(&self.world.doors[i], dg, tx.as_ref());
+                                    draw_door(&self.world.doors[i], dg, tx.as_deref());
                                 }
                             }
                             if c == b'T' {
                                 let tg = self.fog_at(vec3(ctr.x, base + TABLE_H, ctr.y), vf, ctr, cam);
                                 let p = vec3(ctr.x, base + TABLE_H / 2.0, ctr.y);
                                 let s = vec3(1.5, TABLE_H, 1.5);
-                                draw_cube(p, s, tg_, shade(Color::new(0.40, 0.28, 0.18, 1.0), tg));
+                                cube(p, s, tg_, shade(Color::new(0.40, 0.28, 0.18, 1.0), tg));
                             }
                         }
                     }
                 }
             }
         }
+        if out {
+            // atap, supaya rumah tidak menganga dilihat dari halaman
+            let (mw, md) = (map_w(), map_d());
+            cube(vec3(mw / 2.0, FLOORS as f32 * FLOOR_H + 0.12, md / 2.0), vec3(mw + 0.6, 0.24, md + 0.6), None, Color::new(0.09, 0.07, 0.07, 1.0));
+        }
         for &vf in &floors {
             self.draw_rugs(vf, cam);
         }
         // tangga (fisik) selalu digambar satu kali
         self.draw_stairs(cam, false, Color::new(0.52, 0.38, 0.27, 1.0));
-        let near = |p: Vec2| ((p.x - cam.x).powi(2) + (p.y - cam.z).powi(2)).sqrt();
         // lampu gantung
         for l in &self.lamps {
-            if !floors.contains(&l.floor) || near(l.pos) > 18.0 {
+            if !floors.contains(&l.floor) || !view.sees(vec3(l.pos.x, l.floor as f32 * FLOOR_H + 2.4, l.pos.y), 1.2) {
                 continue;
             }
             draw_lamp(l, self.time);
@@ -1675,17 +1755,17 @@ impl Game {
         for fu in &self.world.furn {
             let fz = fu.floor as f32 * FLOOR_H;
             let ctr = fu.center();
-            if !floors.contains(&fu.floor) || near(ctr) > 15.0 {
+            if !floors.contains(&fu.floor) || !view.sees(vec3(ctr.x, fz + 1.0, ctr.y), 1.7) {
                 continue;
             }
             let h = fu.kind.dims().2;
             let fg = self.fog_at(vec3(ctr.x, fz + h * 0.5, ctr.y), fu.floor, fu.front(), cam);
-            draw_furn(fu, fg, tx.as_ref());
+            draw_furn(fu, fg, tx.as_deref());
         }
         // bingkai foto
         for fr in &self.frames {
             let fz = elev(fr.pos, fr.floor);
-            if !floors.contains(&floor_of_z(fz)) || near(fr.pos) > 16.0 {
+            if !floors.contains(&floor_of_z(fz)) || !view.sees(vec3(fr.pos.x, fz + 1.0, fr.pos.y), 1.2) {
                 continue;
             }
             let fg = self.fog_at(vec3(fr.pos.x, fz + 1.5, fr.pos.y), fr.floor, fr.pos, cam);
@@ -1693,7 +1773,7 @@ impl Game {
         }
         // barang
         for it in &self.items {
-            if it.taken || it.broken || !floors.contains(&floor_of_z(it.world_z())) || near(it.pos) > 16.0 {
+            if it.taken || it.broken || !floors.contains(&floor_of_z(it.world_z())) || !view.sees(vec3(it.pos.x, it.world_z() + 0.2, it.pos.y), 0.7) {
                 continue;
             }
             let fg = self.fog_at(vec3(it.pos.x, it.world_z() + 0.2, it.pos.y), it.floor, it.pos, cam);
@@ -1701,12 +1781,13 @@ impl Game {
         }
         // serpihan pecahan
         for sh in &self.shards {
-            if near(vec2(sh.p.x, sh.p.z)) < 16.0 && (sh.p.y - cam.y).abs() < 4.0 {
+            if view.sees(sh.p, 0.3) && (sh.p.y - cam.y).abs() < 4.0 {
                 let sf = if sh.p.y > FLOOR_H - 0.2 { 1 } else { 0 };
                 let fg = self.fog_at(sh.p, sf, vec2(sh.p.x, sh.p.z), cam);
                 draw_shard(sh, fg);
             }
         }
+        self.draw_cops(cam, &floors, &view);
         // orang
         for (i, t) in self.thieves.iter().enumerate() {
             let tz = elev(t.pos, t.floor);
@@ -1716,7 +1797,7 @@ impl Game {
             if self.role == Role::Thief && i == self.view_thief() {
                 continue;
             }
-            if near(t.pos) > 16.0 {
+            if !view.sees(vec3(t.pos.x, tz + 1.0, t.pos.y), 1.3) {
                 continue;
             }
             let d = self.fog_at(vec3(t.pos.x, tz + 1.0, t.pos.y), t.floor, t.pos, cam);
@@ -1747,7 +1828,7 @@ impl Game {
         }
         let hs = &self.host;
         let hz = elev(hs.pos, hs.floor);
-        if floors.contains(&floor_of_z(hz)) {
+        if floors.contains(&floor_of_z(hz)) && view.sees(vec3(hs.pos.x, hz + 1.1, hs.pos.y), 2.0) {
             let d = self.fog_at(vec3(hs.pos.x, hz + 1.2, hs.pos.y), hs.floor, hs.pos, cam);
             let skin = Color::new(0.93, 0.7, 0.58, 1.0);
             let look = match hs.kind {
@@ -2064,12 +2145,17 @@ impl Game {
             let col = if self.banked >= self.quota { Color::new(0.4, 1.0, 0.5, 0.95) } else { Color::new(1.0, 1.0, 1.0, 0.7) };
             let (a1, a2, a3) = (c + rel * s * 1.2, c - rel * s * 0.8 + perp * s * 0.8, c - rel * s * 0.8 - perp * s * 0.8);
             draw_triangle(a1, a2, a3, col);
-            text_c(&format!("mobil {:.0} m", to.length()), c.x, c.y + s * 2.2, h * 0.028, col);
+            let label = if self.boss_here() { format!("mobil {:.0} m", to.length()) } else { "bos pergi".to_string() };
+            text_c(&label, c.x, c.y + s * 2.2, h * 0.028, col);
         }
         // keadaan tuan rumah yang penting bagi semua pemain: hitung mundur polisi, kebisingan di dekat Bob
         if self.state == State::Playing {
             let hk = self.host.kind;
-            if hk == HostKind::Warga && self.host.p.called && !self.car_on {
+            if self.police.phase == COPS_IN {
+                let col = if (self.time * 6.0).sin() > 0.0 { Color::new(1.0, 0.3, 0.25, 1.0) } else { Color::new(0.4, 0.6, 1.0, 1.0) };
+                text_c(&format!("POLISI BERJAGA! Bos pergi. {:.0} DETIK", self.police.t.max(0.0).ceil()), w / 2.0, h * 0.12, h * 0.05, col);
+            }
+            if hk == HostKind::Warga && self.host.p.called && !self.car_on && self.police.phase == 0 {
                 let t = self.host.p.police_t.max(0.0);
                 let col = if t < 10.0 && (self.time * 4.0).sin() > 0.0 { Color::new(1.0, 0.3, 0.25, 1.0) } else { Color::new(1.0, 0.75, 0.3, 1.0) };
                 text_c(&format!("POLISI TIBA {:.0} DETIK", t.ceil()), w / 2.0, h * 0.12, h * 0.05, col);
@@ -2084,7 +2170,7 @@ impl Game {
                 text_c("Bob tidur: jangan berisik", w / 2.0, by - h * 0.012, h * 0.032, Color::new(1.0, 1.0, 1.0, 0.85));
             }
         }
-        if self.role == Role::Thief && self.state == State::Playing && self.thieves[self.view_thief()].alive {
+        if self.role == Role::Thief && !self.spectate && self.state == State::Playing && self.thieves[self.view_thief()].alive {
             // crosshair: titik + garis pendek; membesar dan berwarna saat membidik sesuatu yang bisa dijangkau tangan
             let vt = self.view_thief();
             let c = vec2(w / 2.0, h / 2.0);
@@ -2190,7 +2276,9 @@ impl Game {
             if !mobile {
                 text_c("[Klik / E / F] tangan: ambil barang, buka pintu   [G] jatuhkan   [Q] ganti tangan", w / 2.0, y0 - 8.0, fs * 0.65, LIGHTGRAY);
             }
-            if !self.thieves[0].alive {
+            if self.spectate {
+                text_c("KAMU TEWAS - hidup lagi di stage selanjutnya", w / 2.0, h * 0.12, fs, RED);
+            } else if self.thieves.get(self.local.saturating_sub(1)).map_or(false, |t| !t.alive) {
                 text_c("KAMU TERTEMBAK - menonton rekan", w / 2.0, h * 0.12, fs, RED);
             } else if vt.running {
                 draw_text("LARI (berisik!)", 12.0, fs * 2.2, fs * 0.8, ORANGE);
@@ -2211,7 +2299,7 @@ impl Game {
             let sub = if self.state == State::ThievesWin {
                 format!("Pencuri kabur membawa harta {}", self.loot)
             } else {
-                format!("Semua pencuri tertembak ({})", self.kills)
+                format!("Semua pencuri tumbang ({})", self.kills)
             };
             text_c(&sub, w / 2.0, h * 0.52, fs * 1.2, WHITE);
             if self.end_t > 1.2 {
@@ -2314,8 +2402,8 @@ fn obox(c: Vec3, ax: Vec3, ay: Vec3, az: Vec3, col: Color, lit: bool) {
 fn obox_t(c: Vec3, ax: Vec3, ay: Vec3, az: Vec3, col: Color, lit: bool, tx: Option<&Texture2D>) {
     let light = vec3(0.4, 0.8, 0.3).normalize();
     let axes = [ax, ay, az];
-    let mut vertices: Vec<Vertex> = Vec::with_capacity(24);
-    let mut indices: Vec<u16> = Vec::with_capacity(36);
+    let mut out = [Vertex::new(0.0, 0.0, 0.0, 0.0, 0.0, col); 24];
+    let mut i = 0;
     for a in 0..3 {
         let u = axes[(a + 1) % 3];
         let v = axes[(a + 2) % 3];
@@ -2330,19 +2418,14 @@ fn obox_t(c: Vec3, ax: Vec3, ay: Vec3, az: Vec3, col: Color, lit: bool, tx: Opti
             };
             let cc = Color::new(col.r * k, col.g * k, col.b * k, col.a);
             let cf = c + n;
-            let base = vertices.len() as u16;
             for (su, sv) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
                 let p = cf + u * su + v * sv;
-                vertices.push(Vertex::new(p.x, p.y, p.z, su * 0.5 + 0.5, sv * 0.5 + 0.5, cc));
+                out[i] = Vertex::new(p.x, p.y, p.z, su * 0.5 + 0.5, sv * 0.5 + 0.5, cc);
+                i += 1;
             }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
-    draw_mesh(&Mesh {
-        vertices,
-        indices,
-        texture: tx.cloned(),
-    });
+    push(tx, &out);
 }
 
 /// Anggota badan: kotak memanjang dari titik a ke b.
@@ -3298,7 +3381,7 @@ async fn main() {
             clear_background(Color::new(0.03, 0.03, 0.06, 1.0));
             text_c("HIDE AND SHOT", w / 2.0, h * 0.15, h * 0.11, Color::new(0.9, 0.15, 0.15, 1.0));
             text_c(
-                "Curi harta, bawa ke mobil sampai kuota tercapai. Tiap misi rumah dan tuan rumah berganti.",
+                "Curi harta, bawa ke mobil sampai kuota tercapai. Tiap babak rumah dan tuan rumah diacak.",
                 w / 2.0,
                 h * 0.23,
                 h * 0.035,
@@ -3385,7 +3468,7 @@ async fn main() {
             }
             if start {
                 level = 1;
-                pseed = 0;
+                pseed = plan_gen::next_seed(pseed);
                 game = Some(Game::new_level(role, n_thieves, level, pseed));
                 ts = Touchy::default();
                 in_menu = false;
@@ -3410,11 +3493,11 @@ async fn main() {
                 }
                 if g.state != State::Playing && g.end_t > 1.2 && !to_menu {
                     if tap_pos().is_some() || is_key_pressed(KeyCode::Enter) {
-                        // menang: rumah baru di level berikutnya; kalah: ulangi misi yang sama
+                        // menang: level naik; menang atau kalah, rumah dan tuan rumah diacak lagi
                         if g.state == State::ThievesWin {
                             level += 1;
-                            pseed = pseed.wrapping_mul(1664525).wrapping_add(1013904223 ^ level) | 1;
                         }
+                        pseed = plan_gen::next_seed(pseed);
                         next_game = Some(Game::new_level(role_of(g), n_thieves, level, pseed));
                     }
                 }

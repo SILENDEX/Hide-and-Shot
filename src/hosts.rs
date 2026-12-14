@@ -14,6 +14,17 @@ impl HostKind {
     pub fn for_level(level: u32) -> HostKind {
         [HostKind::Hunter, HostKind::Warga, HostKind::Nenek, HostKind::Bob][((level.max(1) - 1) % 4) as usize]
     }
+    /// Tipe tuan rumah satu babak: diacak dari benih (sama di semua pemain LAN). Benih 0 = urutan tetap (dipakai tes).
+    pub fn for_stage(level: u32, seed: u32) -> HostKind {
+        if seed == 0 {
+            return HostKind::for_level(level);
+        }
+        let mut h = seed.wrapping_mul(0x9E37_79B1);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x85EB_CA6B);
+        h ^= h >> 13;
+        HostKind::for_level(1 + h % 4)
+    }
     pub fn name(self) -> &'static str {
         match self {
             HostKind::Hunter => "Pemburu",
@@ -321,8 +332,7 @@ impl Game {
                 if self.car_on {
                     // sudah menyalakan mobil: lolos, polisi datang terlambat
                 } else {
-                    self.state = State::HostWin;
-                    self.say("Polisi tiba! Pencuri tertangkap", 4.0);
+                    self.police_arrive();
                 }
             }
         }

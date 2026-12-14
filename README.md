@@ -123,13 +123,26 @@ Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan
 - **Kuota.** Bawa harta ke dekat mobil (otomatis disetor). Mobil hanya bisa dinyalakan bila harta yang disetor mencapai kuota level
   (`quota_for`, naik tiap level). Setelah mesin menyala, kamu harus ada di dekat mobil saat ia berangkat. Panah di layar menunjuk mobil.
 - **Rumah berganti tiap misi.** Level 1 memakai denah rancangan tangan; level berikutnya memakai denah acak (`plan_gen.rs`) dari benih
-  yang sama di semua pemain LAN. Menang = level berikutnya (rumah baru, kuota naik), kalah = ulang misi yang sama.
+  yang sama di semua pemain LAN. Menang = level berikutnya (kuota naik), kalah = level yang sama; di keduanya rumah dan tuan rumah diacak ulang.
   Aturan denah acak diperiksa lewat tes (dinding tipis, semua ruangan dan perabot terjangkau, tangga punya ruang masuk-keluar).
-- **Tuan rumah berbeda tiap level** (`hosts.rs`, urutan Pemburu, Warga, Nenek, Bob, lalu berulang):
+- **Tuan rumah diacak tiap babak** (`hosts.rs`):
   - Pemburu: senapan, peka suara (seperti sebelumnya).
-  - Warga: menelepon polisi begitu melihat atau mendengar maling; polisi tiba 30 detik kemudian (pencuri tertangkap bila mobil belum
-    menyala), lalu ia lari ke kamar dan mengunci pintunya.
+  - Warga: menelepon polisi begitu melihat atau mendengar maling; polisi tiba 30 detik kemudian dan berjaga (lihat di bawah), lalu ia lari ke kamar dan mengunci pintunya.
   - Nenek: mengejar dan memukul dengan sapu (3 pukulan), tapi pelupa: ingatannya cepat hilang, lalu ia bingung sebentar.
   - Bob: tidur di kasur; bila rumah berisik (ada bar kebisingan di layar) ia bangun, berlari sangat cepat berkeliling rumah, mendobrak
     pintu tertutup sampai terlempar, dan sekali tabrak pencuri tewas. Setelah lama tak ada suara ia tidur lagi.
   Tuan rumah yang dimainkan manusia memakai tombol aksi tokohnya (tembak, telepon / kunci kamar, ayun sapu, bangun).
+
+## Pembaruan: ruang tunggu mobil, bos, polisi, dan kinerja
+
+- **Ruang tunggu LAN di dalam van.** Setelah BUAT GAME (atau tersambung lewat GABUNG) kamu duduk di van hitam bos yang melaju malam hari.
+  Geser layar / tahan klik untuk melihat sekeliling. Pembuat game menekan MULAI.
+- **Telat bergabung** (game sudah berjalan): tewas, hanya menonton, lalu hidup di stage berikutnya. Kursinya tetap dimainkan bot
+  sampai stage itu selesai. Semua perangkat harus memakai versi game yang sama.
+- **Bos**: siluet hitam bertopi koboi dengan mata merah, duduk di balik setir van hitam pelarian.
+- **Polisi** (stage tuan rumah Warga): waktu habis tidak langsung kalah. Polisi masuk dan mengejar pencuri selama 45 detik,
+  bos pergi (harta tidak bisa disetor dan mobil tidak bisa dipakai), lalu kembali setelah polisi pergi.
+- **Acak tiap babak**: denah (termasuk dicerminkan utara-selatan) dan tuan rumah, juga setelah kalah.
+- **Perbaikan**: dinding timur yang berlubang di peta awal, celah di atas pintu depan, dan celah antara dinding dan lantai atas.
+- **Kinerja**: kotak digambar per kelompok tekstur (`render.rs`), hanya yang ada dalam pandangan kamera yang digambar,
+  dan cahaya diam disimpan agar tidak dihitung ulang tiap frame.

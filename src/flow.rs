@@ -96,7 +96,7 @@ impl Game {
                 count += 1;
             }
         }
-        if count == 0 {
+        if count == 0 || !self.boss_here() {
             return;
         }
         self.thieves[ti].carry = Carry::default();
@@ -118,6 +118,12 @@ impl Game {
     /// Menyalakan mobil bila kuota sudah tercapai; pencuri `ti` harus dekat mobil.
     pub fn try_start_car(&mut self, ti: usize) -> bool {
         if self.car_on || self.state != State::Playing {
+            return false;
+        }
+        if !self.boss_here() {
+            if self.role == Role::Thief && self.view_thief() == ti {
+                self.say("Bos belum kembali. Tunggu polisi pergi!", 2.5);
+            }
             return false;
         }
         let t = &self.thieves[ti];
@@ -143,9 +149,13 @@ impl Game {
     }
 
     /// Alur harian: animasi pintu depan, setor harta, penyalaan mobil, dan kemenangan.
-    pub fn update_flow(&mut self, dt: f32) {
+    pub fn animate_front(&mut self, dt: f32) {
         let target = if self.front_is_open() { 1.0 } else { 0.0 };
         self.front_anim += (target - self.front_anim).clamp(-dt * 2.2, dt * 2.2);
+    }
+
+    pub fn update_flow(&mut self, dt: f32) {
+        self.animate_front(dt);
         if self.state != State::Playing {
             return;
         }
@@ -171,6 +181,16 @@ impl Game {
 impl Game {
     /// Daun pintu depan berayun keluar mengikuti `front_anim`.
     pub fn draw_front_door(&self, cam: Vec3) {
+        if self.front_is_open() {
+            let (c, sz) = (front_center(), tile_size(self.front_cell().0 as i32, self.front_cell().1 as i32));
+            let fog = self.fog_at(vec3(c.x - 0.15, 2.3, c.y), 0, vec2(c.x - 0.15, c.y), cam);
+            let wall = shade(Color::new(0.6, 0.56, 0.5, 1.0), fog);
+            cube(vec3(c.x, (2.1 + FLOOR_H) / 2.0, c.y), vec3(sz.x, FLOOR_H - 2.1, sz.y), None, wall);
+            let jw = sz.y / 2.0 - 0.8;
+            for sg in [-1.0f32, 1.0] {
+                cube(vec3(c.x, 1.05, c.y + sg * (0.8 + jw / 2.0)), vec3(sz.x, 2.1, jw), None, wall);
+            }
+        }
         let a = self.front_anim;
         if a < 0.01 {
             return;
@@ -185,39 +205,5 @@ impl Game {
         obox(c, dir * 0.8, vec3(0.0, 1.05, 0.0), side * 0.03, wood, true);
         let knob = hinge + dir * 1.45 + vec3(0.0, 1.0, 0.0) + side * 0.05;
         draw_sphere(knob, 0.04, None, shade(Color::new(0.8, 0.65, 0.25, 1.0), fog));
-    }
-
-    /// Mobil pelarian di halaman: bodi, kabin kaca, roda, lampu depan menyala saat mesin hidup.
-    pub fn draw_car(&self, cam: Vec3) {
-        let c = car_pos();
-        if (c - vec2(cam.x, cam.z)).length() > 60.0 {
-            return;
-        }
-        // malam hari: bodi hanya diterangi bulan dan lampu jalan, jadi diredupkan; lampu mobil tetap terang
-        let moon = |c: Color| shade(c, 7.0);
-        let body = moon(Color::new(0.55, 0.06, 0.07, 1.0));
-        let dark = moon(Color::new(0.06, 0.06, 0.07, 1.0));
-        let glass = moon(Color::new(0.14, 0.2, 0.28, 1.0));
-        // panjang di sumbu z, depan menghadap utara (z negatif)
-        draw_cube(vec3(c.x, 0.62, c.y), vec3(1.9, 0.7, 4.5), None, body);
-        draw_cube(vec3(c.x, 1.18, c.y + 0.3), vec3(1.7, 0.55, 2.5), None, glass);
-        draw_cube(vec3(c.x, 1.5, c.y + 0.3), vec3(1.6, 0.08, 2.3), None, body);
-        for (dx, dz) in [(-0.95f32, -1.4f32), (0.95, -1.4), (-0.95, 1.4), (0.95, 1.4)] {
-            draw_cube(vec3(c.x + dx, 0.32, c.y + dz), vec3(0.3, 0.64, 0.64), None, dark);
-        }
-        let lamp_on = self.car_on;
-        let hl = if lamp_on { Color::new(1.0, 0.95, 0.7, 1.0) } else { Color::new(0.35, 0.34, 0.3, 1.0) };
-        let tl = if lamp_on { Color::new(1.0, 0.1, 0.1, 1.0) } else { Color::new(0.3, 0.04, 0.04, 1.0) };
-        for dx in [-0.65f32, 0.65] {
-            draw_cube(vec3(c.x + dx, 0.7, c.y - 2.26), vec3(0.4, 0.2, 0.06), None, hl);
-            draw_cube(vec3(c.x + dx, 0.7, c.y + 2.26), vec3(0.4, 0.2, 0.06), None, tl);
-        }
-        if lamp_on {
-            // kerucut cahaya samar di depan mobil
-            for k in 1..6 {
-                let z = c.y - 2.4 - k as f32 * 1.6;
-                draw_sphere(vec3(c.x, 0.6, z), 0.5 + k as f32 * 0.5, None, Color::new(1.0, 0.95, 0.7, 0.05));
-            }
-        }
     }
 }
