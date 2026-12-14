@@ -146,3 +146,15 @@ Tap yang sangat cepat (mulai dan lepas dalam satu frame) kini tetap terbaca, dan
 - **Perbaikan**: dinding timur yang berlubang di peta awal, celah di atas pintu depan, dan celah antara dinding dan lantai atas.
 - **Kinerja**: kotak digambar per kelompok tekstur (`render.rs`), hanya yang ada dalam pandangan kamera yang digambar,
   dan cahaya diam disimpan agar tidak dihitung ulang tiap frame.
+
+## Pembaruan: cahaya halus, Bob, dan tiga penjaga baru
+
+- **Cahaya** (`light.rs`): dinding, lantai, dan plafon diterangi per titik sehingga gradasinya halus, bayangannya lunak, dan sudut
+  ruangan sedikit lebih gelap. Lantai tidak lagi bermotif papan catur. Hasilnya disimpan; dihitung ulang hanya di sekitar lampu yang
+  pecah atau pintu yang dibuka/ditutup.
+- **Bob**: model sendiri (piyama bergaris, topi tidur), turun dari kasur dengan benar, lebih peka suara, dan bar kebisingannya
+  turun sangat lambat.
+- **Anjing**: keluar dari rumah anjing di dalam rumah, larinya cepat (lebih cepat dari pencuri), dua gigitan tewas.
+- **Hantu**: hitam bermata merah. Saat muncul (sekitar 22 detik) seluruh rumah padam; menembus dinding, sentuhannya mematikan.
+- **Boneka**: diam tergeletak selama dilihat; saat tidak dilihat berlari kencang dan mematahkan leher.
+- Tuan rumah sekarang diacak dari 7 jenis. Semua perangkat LAN harus memakai versi yang sama.

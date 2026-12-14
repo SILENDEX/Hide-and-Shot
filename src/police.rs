@@ -78,6 +78,18 @@ impl Game {
             return;
         }
         self.police.t -= dt;
+        // melihat pencuri: waktu jaga polisi diulang dari awal
+        let spotted = self.police.cops.iter().any(|c| {
+            self.thieves.iter().any(|t| {
+                let to = t.pos - c.pos;
+                let ahead = to.length() < 1.5 || to.normalize_or_zero().dot(vec2(c.yaw.cos(), c.yaw.sin())) > 0.5;
+                t.alive && t.floor == c.floor && to.length() < 10.0 && ahead && los(&self.world, c.floor, c.pos, t.pos)
+            })
+        });
+        if spotted && self.police.t < POLICE_STAY - ARRIVE_GRACE {
+            self.police.phase = COPS_IN;
+            self.police.t = POLICE_STAY - ARRIVE_GRACE - 0.01;
+        }
         if self.police.phase == COPS_IN && self.police.t <= 0.0 {
             self.police.phase = COPS_LEAVING;
             self.police.t = LEAVE_MAX;

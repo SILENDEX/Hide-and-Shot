@@ -1056,7 +1056,10 @@ fn tuan_rumah_berganti_tiap_level_dan_rumah_berganti() {
     assert_eq!(kinds[1], HostKind::Warga);
     assert_eq!(kinds[2], HostKind::Nenek);
     assert_eq!(kinds[3], HostKind::Bob);
-    assert_eq!(kinds[4], HostKind::Hunter);
+    assert_eq!(kinds[4], HostKind::Dog);
+    assert_eq!(kinds[5], HostKind::Ghost);
+    assert_eq!(kinds[6], HostKind::Doll);
+    assert_eq!(kinds[7], HostKind::Hunter);
     assert!(quota_for(2) > quota_for(1) && quota_for(6) > quota_for(3));
     let g1 = Game::new_level(Role::Thief, 3, 1, 0);
     let seed_of = |k: HostKind, from: u32| (from..).find(|&s| HostKind::for_stage(1, s) == k).unwrap();
@@ -1161,7 +1164,7 @@ fn warga_menelepon_polisi_lalu_mengunci_diri() {
 
 #[test]
 fn nenek_mengejar_dengan_sapu_tapi_pelupa() {
-    let mut g = solo_level(3, 9);
+    let mut g = solo_level(3, 30);
     assert_eq!(g.host.kind, HostKind::Nenek);
     let (a, b, _d) = open_pair(&g, g.host.floor).expect("pintu");
     g.host.pos = b;
@@ -1259,7 +1262,7 @@ fn babak_diacak_dan_semua_denah_aman_dimainkan() {
         assert!(p == 0 || HostKind::for_stage(1, n) != HostKind::for_stage(1, p), "tuan rumah sama dua babak berturut-turut");
         p = n;
     }
-    assert_eq!(kinds.len(), 4);
+    assert_eq!(kinds.len(), 7);
     assert!(flipped > 150, "denah cermin jarang: {}", flipped);
     assert!(fallback < 20, "terlalu sering jatuh ke denah klasik: {}", fallback);
     set_plan(Plan::classic());
@@ -1355,6 +1358,91 @@ fn dinding_luar_tertutup_rapat() {
                 }
             }
         }
+    }
+    set_plan(Plan::classic());
+}
+
+/// Penjaga level `level` (5 = anjing, 6 = hantu, 7 = boneka) dengan satu pencuri manusia yang diam.
+fn guard_level(level: u32) -> Game {
+    rand::srand(77);
+    let mut g = Game::new_level(Role::Thief, 1, level, 0);
+    g.local = 1;
+    g.thieves[0].human = true;
+    g
+}
+
+fn run_secs(g: &mut Game, secs: f32) {
+    for _ in 0..(secs / 0.05) as usize {
+        g.update(0.05, &Input::default());
+    }
+}
+
+#[test]
+fn anjing_keluar_dari_rumahnya_mengejar_dan_menggigit() {
+    let mut g = guard_level(5);
+    assert_eq!(g.host.kind, HostKind::Dog);
+    assert!(g.host.p.hidden && !g.host_solid(), "anjing mulai di dalam rumah anjing");
+    assert!(!outside(g.host.pos));
+    run_secs(&mut g, 15.0);
+    assert!(!g.host.p.hidden, "anjing harus keluar");
+    run_secs(&mut g, 40.0);
+    assert!(!g.thieves[0].alive, "anjing harus mengejar dan menggigit sampai tewas");
+}
+
+#[test]
+fn hantu_memadamkan_seluruh_rumah() {
+    let mut g = guard_level(6);
+    assert_eq!(g.host.kind, HostKind::Ghost);
+    let spot = g.lamps[0].pos;
+    let p = vec3(spot.x, g.lamps[0].floor as f32 * FLOOR_H + 1.0, spot.y);
+    let on = g.light_at(p, g.lamps[0].floor, spot, vec3(-50.0, 0.0, -50.0));
+    assert!(!g.blackout() && on > 0.3);
+    run_secs(&mut g, 19.0);
+    assert!(g.blackout(), "hantu muncul: lampu padam");
+    let off = g.light_at(p, g.lamps[0].floor, spot, vec3(-50.0, 0.0, -50.0));
+    assert!(off < 0.06, "harus gelap total: {}", off);
+    run_secs(&mut g, 30.0);
+    assert!(!g.thieves[0].alive, "pencuri yang diam harus tersusul hantu");
+}
+
+#[test]
+fn boneka_jatuh_saat_dilihat_dan_berlari_saat_tidak() {
+    let mut g = guard_level(7);
+    assert_eq!(g.host.kind, HostKind::Doll);
+    let (a, b, _) = open_pair(&g, 0).expect("pintu");
+    let dir = (b - a).normalize_or_zero();
+    g.host.floor = 0;
+    g.host.pos = a;
+    g.thieves[0].floor = 0;
+    g.thieves[0].pos = a - dir * 0.9;
+    g.thieves[0].yaw = dir.y.atan2(dir.x);
+    run_secs(&mut g, 12.0);
+    assert!(g.host.p.frozen && (g.host.pos - a).length() < 0.01, "dilihat: boneka diam");
+    assert!(g.thieves[0].alive);
+    g.thieves[0].yaw += PI;
+    run_secs(&mut g, 2.0);
+    assert!(!g.thieves[0].alive, "tidak dilihat: boneka menyerang");
+}
+
+#[test]
+fn bob_turun_dari_kasur_dan_bisa_berlari() {
+    for s in 0..40u32 {
+        let seed = (1 + s * 613..).find(|&x| HostKind::for_stage(1, x) == HostKind::Bob).unwrap();
+        rand::srand(seed as u64);
+        let mut g = Game::new_level(Role::Thief, 1, 1, seed);
+        g.thieves[0].pos = vec2(map_w() + 9.0, door_y());
+        let bed = g.host.p.bed;
+        g.emit_noise(g.host.pos, g.host.floor, 2, 0.0);
+        g.update(0.05, &Input::default());
+        g.emit_noise(g.host.pos, g.host.floor, 2, 0.0);
+        g.update(0.05, &Input::default());
+        assert!(!g.host.p.asleep, "seed {}: suara dekat membangunkan Bob", seed);
+        let mut far = 0.0f32;
+        for _ in 0..200 {
+            g.update(0.05, &Input::default());
+            far = far.max((g.host.pos - bed).length());
+        }
+        assert!(far > 3.0, "seed {}: Bob terjebak di kasur (jarak terjauh {})", seed, far);
     }
     set_plan(Plan::classic());
 }

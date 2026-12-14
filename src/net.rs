@@ -634,6 +634,8 @@ impl Game {
         // keadaan khusus tuan rumah (telepon polisi, tidur, bingung, ayunan sapu)
         let p = &self.host.p;
         b.push(p.called as u8 | (p.asleep as u8) << 1 | ((p.confused_t > 0.0) as u8) << 2 | (p.locked_in as u8) << 3);
+        b.push(p.hidden as u8 | (p.frozen as u8) << 1);
+        b.push(p.awake_t.clamp(0.0, 255.0).ceil() as u8);
         b.push(p.police_t.clamp(0.0, 255.0) as u8);
         b.push((p.phone_t * 50.0).clamp(0.0, 255.0) as u8);
         b.push((p.noise_acc * 200.0).clamp(0.0, 255.0) as u8);
@@ -746,6 +748,7 @@ impl Game {
                 22 => Sfx::Smash,
                 23 => Sfx::Snore,
                 24 => Sfx::Scream,
+                25 => Sfx::Bark,
                 _ => Sfx::Frame,
             };
             let floor = r.floor();
@@ -803,6 +806,8 @@ impl Game {
             d.broken = broken;
         }
         let fl = r.u8();
+        let guard = r.u8();
+        let awake = r.u8() as f32;
         let (police, phone, noise, swing) = (r.u8() as f32, r.u8() as f32 / 50.0, r.u8() as f32 / 200.0, r.u8() as f32 / 100.0);
         let p = &mut self.host.p;
         p.called = fl & 1 != 0;
@@ -810,6 +815,9 @@ impl Game {
         p.asleep = fl & 2 != 0;
         p.confused_t = if fl & 4 != 0 { 1.0 } else { 0.0 };
         p.locked_in = fl & 8 != 0;
+        p.hidden = guard & 1 != 0;
+        p.frozen = guard & 2 != 0;
+        p.awake_t = awake;
         p.police_t = police;
         p.phone_t = phone;
         p.noise_acc = noise;

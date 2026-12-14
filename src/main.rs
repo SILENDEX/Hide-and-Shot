@@ -11,7 +11,10 @@ mod audio;
 mod boss;
 mod flow;
 mod police;
+mod shop;
+mod guards;
 mod hosts;
+mod light;
 mod lobby;
 mod plan;
 mod plan_gen;
@@ -24,7 +27,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use guards::*;
 use house::*;
+use light::*;
 use lobby::*;
 use boss::*;
 use flow::*;
@@ -447,6 +452,7 @@ enum Sfx {
     Smash,
     Snore,
     Scream,
+    Bark,
 }
 
 /// Satu suara yang akan diputar: sudah dihitung volume, arah kiri-kanan (-1..1) dan apakah teredam
@@ -603,13 +609,13 @@ struct Game {
     /// kotak 12 cm yang sudah punya titik rabaan (agar titik tidak menumpuk)
     touch_set: HashSet<(i32, i32, i32)>,
     /// cahaya diam yang sudah dihitung (tanda keadaan lampu/pintu, nilai per titik)
-    light_cache: std::cell::RefCell<(u64, LightMap)>,
+    light_cache: std::cell::RefCell<LightCache>,
     police: Police,
     /// pemain LAN yang telat bergabung: tewas (hanya menonton) sampai stage berikutnya
     spectate: bool,
+    gear: shop::Gear,
 }
 
-type LightMap = std::collections::HashMap<(u8, i32, i32, i32, i32, i32), f32>;
 
 impl Game {
     fn new(role: Role, n: usize) -> Game {
@@ -740,6 +746,9 @@ impl Game {
                 HostKind::Warga => "Kamu Warga: klik = menelepon polisi (30 detik), klik lagi = kunci kamar.".to_string(),
                 HostKind::Nenek => "Kamu Nenek: klik = ayunkan sapu. Jangan lupa tujuanmu!".to_string(),
                 HostKind::Bob => "Kamu Bob: tidur, klik untuk bangun lalu berlari. Tabrak pencuri!".to_string(),
+                HostKind::Dog => "Kamu Anjing: klik = keluar kandang. Kejar dan gigit pencuri!".to_string(),
+                HostKind::Ghost => "Kamu Hantu: klik = muncul dan padamkan lampu. Sentuh pencuri!".to_string(),
+                HostKind::Doll => "Kamu Boneka: hanya bisa bergerak saat tidak dilihat. Dekati pencuri!".to_string(),
             }
         } else {
             format!(
@@ -787,6 +796,7 @@ impl Game {
             light_cache: Default::default(),
             police: Police::default(),
             spectate: false,
+            gear: Default::default(),
         };
         g.setup_host();
         g
@@ -915,11 +925,15 @@ impl Game {
         }
         self.inputs[self.local] = *inp;
         let host_inp = self.inputs[0];
-        self.update_host(dt, &host_inp);
+        if self.gear.sleep_t <= 0.0 {
+            self.update_host(dt, &host_inp);
+        }
+        self.update_gear(dt);
         for i in 0..self.thieves.len() {
             let thief_inp = self.inputs[i + 1];
             self.update_thief(i, dt, &thief_inp);
         }
+        self.bots_watch_doll();
         self.update_police(dt);
         self.separate_bodies();
         self.update_props(dt);
@@ -943,6 +957,9 @@ impl Game {
                 for b in (a + 1)..n {
                     let get = |g: &Game, i: usize| -> Option<(Vec2, usize)> {
                         if i == 0 {
+                            if !g.host_solid() {
+                                return None;
+                            }
                             Some((g.host.pos, g.host.floor))
                         } else if g.thieves[i - 1].alive {
                             Some((g.thieves[i - 1].pos, g.thieves[i - 1].floor))
@@ -1498,7 +1515,7 @@ impl Game {
                 }
             }
         }
-        if emit {
+        if emit && self.step_audible(i) {
             self.emit_noise(p, f, 0, yw);
         }
     }
@@ -1529,7 +1546,12 @@ impl Game {
         };
         let vz = elev(vpos, vf);
         let bob = (h_anim * 8.0).cos().abs() * 0.035 * h_gait.clamp(0.0, 2.0);
-        let cam_y = vz + if host_view { HOST_EYE } else { 1.5 } + bob;
+        let eye = match self.host.kind {
+            HostKind::Dog => 0.95,
+            HostKind::Doll => 0.6,
+            _ => HOST_EYE,
+        };
+        let cam_y = vz + if host_view { eye } else { 1.5 } + bob;
         let cam_pos = vec3(vpos.x, cam_y, vpos.y);
         let front = vec3(
             yaw.cos() * self.pitch.cos(),
@@ -1554,7 +1576,10 @@ impl Game {
         } else {
             self.draw_lit(cam_pos, vz, View::new(cam_pos, front, 1.2, w / h.max(1.0)));
         }
-        self.draw_viewmodel(cam_pos, front, host_view);
+        // anjing, hantu, dan boneka tidak memegang senapan
+        if !(host_view && matches!(self.host.kind, HostKind::Dog | HostKind::Ghost | HostKind::Doll)) {
+            self.draw_viewmodel(cam_pos, front, host_view);
+        }
         flush();
         set_default_camera();
         self.draw_hud(w, h, mobile, ts, floor_of_z(vz));
@@ -1624,7 +1649,7 @@ impl Game {
             let mut l = l.borrow_mut();
             l.clear();
             for lamp in &self.lamps {
-                if lamp.on && floors.contains(&lamp.floor) {
+                if lamp.on && !self.blackout() && floors.contains(&lamp.floor) {
                     let lp = vec3(lamp.pos.x, lamp.floor as f32 * FLOOR_H + lamp.z(), lamp.pos.y);
                     if (lp - cam).length() < 20.0 {
                         l.push(lp);
@@ -1636,6 +1661,7 @@ impl Game {
         let tp = tx.as_ref().map(|t| &t.plaster);
         let tg_ = tx.as_ref().map(|t| &t.grain);
         // pemandangan luar (langit, bulan, pohon) terlihat lewat jendela
+        self.refresh_lights();
         self.draw_exterior(cam, view);
         self.draw_car(cam);
         self.draw_front_door(cam);
@@ -1657,36 +1683,7 @@ impl Game {
                     let hole = is_stair(x, y);
                     match c {
                         b'#' => {
-                            let fg = self.wall_fog(vf, ctr, 1.5, cam);
-                            let p = vec3(ctr.x, base + FLOOR_H / 2.0, ctr.y);
-                            let s = vec3(tile_size(x, y).x, FLOOR_H, tile_size(x, y).y);
-                            // ruangan di sisi yang menghadap kamera menentukan warna dinding
-                            let mut nearest: Option<(f32, i32, i32)> = None;
-                            for (ddx, ddy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                                let (nx, ny) = (x + ddx, y + ddy);
-                                if nx < 0 || ny < 0 || nx >= MW as i32 || ny >= MH as i32 {
-                                    continue;
-                                }
-                                if matches!(self.world.at(vf, nx, ny), b'#' | b'X') {
-                                    continue;
-                                }
-                                let d = (tile_center(nx, ny) - vec2(cam.x, cam.z)).length();
-                                if nearest.map_or(true, |b| d < b.0) {
-                                    nearest = Some((d, nx, ny));
-                                }
-                            }
-                            let st = match nearest {
-                                Some((_, nx, ny)) => style_at(vf, nx, ny),
-                                None => style_at(vf, x, y),
-                            };
-                            if is_window(vf, x, y) {
-                                self.draw_window(vf, x, y, fg, &st, tp);
-                            } else {
-                                cube(p, s, tp, shade(st.wall, fg));
-                                if (ctr - vec2(cam.x, cam.z)).length() < 14.0 {
-                                    self.draw_wall_trim(vf, x, y, fg, tx.as_deref());
-                                }
-                            }
+                            self.draw_wall(vf, x, y, cam, tx.as_deref());
                         }
                         b'X' => {
                             let fg = self.wall_fog(vf, ctr, 1.5, cam);
@@ -1698,29 +1695,41 @@ impl Game {
                         _ => {
                             // lantai dan langit-langit (tidak digambar di atas lubang tangga)
                             let st = style_at(vf, x, y);
-                            let fc = if (x + y) % 2 == 0 { st.floor_a } else { st.floor_b };
+                            let (x0, x1, z0, z1) = (ctr.x - sz.x / 2.0, ctr.x + sz.x / 2.0, ctr.y - sz.y / 2.0, ctr.y + sz.y / 2.0);
+                            // sudut yang menempel dinding sedikit lebih gelap
+                            let solid = |dx: i32, dy: i32| self.world.at(vf, x + dx, y + dy) == b'#';
+                            let (w0, w1, n0, n1) = (solid(-1, 0), solid(1, 0), solid(0, -1), solid(0, 1));
+                            let edge = |d: f32| 1.0 - 0.24 * (-d / 0.35).exp();
+                            let ao = |a: f32, b: f32| {
+                                let mut k = 1.0;
+                                if w0 { k *= edge(a * sz.x); }
+                                if w1 { k *= edge((1.0 - a) * sz.x); }
+                                if n0 { k *= edge(b * sz.y); }
+                                if n1 { k *= edge((1.0 - b) * sz.y); }
+                                k
+                            };
                             if !hole {
-                                let fg = self.fog_at(vec3(ctr.x, base + 0.02, ctr.y), vf, ctr, cam);
                                 let ftex = if st.tiled {
                                     tx.as_ref().map(|t| &t.tiles)
                                 } else {
                                     tx.as_ref().map(|t| &t.planks[((x * 7 + y * 13) % 3) as usize])
                                 };
-                                cube(vec3(ctr.x, base - 0.05, ctr.y), vec3(tile_size(x, y).x, 0.1, tile_size(x, y).y), ftex, shade(fc, fg));
+                                let y0 = base + 0.001;
+                                self.lit_face(vf, vec3(x0, y0, z0), vec3(sz.x, 0.0, 0.0), vec3(0.0, 0.0, sz.y), Vec2::ZERO, st.floor_a, ftex, cam, &ao);
                             }
                             if !hole || vf == 1 {
-                                let cg = self.fog_at(vec3(ctr.x, base + WALL_H - 0.05, ctr.y), vf, ctr, cam);
-                                cube(
-                                    vec3(ctr.x, base + WALL_H + 0.1, ctr.y),
-                                    vec3(tile_size(x, y).x, 0.2, tile_size(x, y).y),
-                                    tp,
-                                    shade(Color::new(0.80, 0.78, 0.74, 1.0), cg),
-                                );
+                                let y1 = base + WALL_H;
+                                self.lit_face(vf, vec3(x0, y1, z0), vec3(sz.x, 0.0, 0.0), vec3(0.0, 0.0, sz.y), Vec2::ZERO, Color::new(0.80, 0.78, 0.74, 1.0), tp, cam, &ao);
+                            }
+                            // tepi lubang tangga: tutup celah antara plafon dan lantai atas
+                            if vf == 0 && !hole && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| is_stair(x + dx, y + dy)) {
+                                cube(vec3(ctr.x, (WALL_H + FLOOR_H) / 2.0, ctr.y), vec3(sz.x, FLOOR_H - WALL_H - 0.01, sz.y), None, Color::new(0.08, 0.07, 0.06, 1.0));
                             }
                             if c == b'P' {
                                 if let Some(i) = self.world.door_idx(vf, x, y) {
                                     let dg = self.wall_fog(vf, ctr, 1.3, cam);
                                     draw_door(&self.world.doors[i], dg, tx.as_deref());
+                                    self.draw_door_wall(vf, x, y, cam, tp);
                                 }
                             }
                             if c == b'T' {
@@ -1749,7 +1758,9 @@ impl Game {
             if !floors.contains(&l.floor) || !view.sees(vec3(l.pos.x, l.floor as f32 * FLOOR_H + 2.4, l.pos.y), 1.2) {
                 continue;
             }
-            draw_lamp(l, self.time);
+            let mut l = *l;
+            l.on &= !self.blackout();
+            draw_lamp(&l, self.time);
         }
         // perabot
         for fu in &self.world.furn {
@@ -1827,15 +1838,32 @@ impl Game {
             draw_human(vec3(t.pos.x, tz, t.pos.y), &look, &pose, d, 1.0, true, false);
         }
         let hs = &self.host;
+        // rumah anjing selalu ada di tempatnya
+        if hs.kind == HostKind::Dog {
+            let k = hs.p.bed;
+            let kz = hs.p.bed_floor as f32 * FLOOR_H;
+            if floors.contains(&hs.p.bed_floor) && view.sees(vec3(k.x, kz + 0.6, k.y), 1.3) {
+                draw_kennel(vec3(k.x, kz, k.y), hs.p.bed_yaw, self.fog_at(vec3(k.x, kz + 0.8, k.y), hs.p.bed_floor, k, cam));
+            }
+        }
         let hz = elev(hs.pos, hs.floor);
-        if floors.contains(&floor_of_z(hz)) && view.sees(vec3(hs.pos.x, hz + 1.1, hs.pos.y), 2.0) {
+        if !hs.p.hidden && floors.contains(&floor_of_z(hz)) && view.sees(vec3(hs.pos.x, hz + 1.1, hs.pos.y), 2.0) {
             let d = self.fog_at(vec3(hs.pos.x, hz + 1.2, hs.pos.y), hs.floor, hs.pos, cam);
+            let feet = vec3(hs.pos.x, hz, hs.pos.y);
+            match hs.kind {
+                HostKind::Bob if hs.p.asleep => return draw_bob_asleep(feet, hs.yaw, d, self.time),
+                HostKind::Bob => return draw_bob(feet, hs.yaw, hs.anim * 2.6, hs.gait, d),
+                HostKind::Dog => return draw_dog(feet, hs.yaw, hs.anim * 4.0, hs.gait, d),
+                HostKind::Ghost => return draw_ghost(feet, hs.yaw, self.time),
+                HostKind::Doll => return draw_doll(feet, hs.yaw, hs.anim * 4.0, hs.p.frozen, d.min(9.0)),
+                _ => {}
+            }
             let skin = Color::new(0.93, 0.7, 0.58, 1.0);
             let look = match hs.kind {
                 HostKind::Hunter => Look { skin, shirt: Color::new(0.75, 0.2, 0.12, 1.0), pants: Color::new(0.16, 0.2, 0.38, 1.0), accent: Color::new(0.72, 0.72, 0.72, 1.0), thief: false, host: true },
                 HostKind::Warga => Look { skin, shirt: Color::new(0.3, 0.62, 0.45, 1.0), pants: Color::new(0.25, 0.3, 0.52, 1.0), accent: Color::new(0.28, 0.18, 0.1, 1.0), thief: false, host: false },
                 HostKind::Nenek => Look { skin, shirt: Color::new(0.55, 0.3, 0.6, 1.0), pants: Color::new(0.5, 0.27, 0.55, 1.0), accent: Color::new(0.85, 0.85, 0.88, 1.0), thief: false, host: false },
-                HostKind::Bob => Look { skin: Color::new(0.85, 0.62, 0.5, 1.0), shirt: Color::new(0.25, 0.32, 0.72, 1.0), pants: Color::new(0.3, 0.3, 0.38, 1.0), accent: Color::new(0.1, 0.07, 0.05, 1.0), thief: false, host: true },
+                _ => return,
             };
             let prop = match hs.kind {
                 HostKind::Warga if hs.p.called && hs.p.phone_t > 0.0 => 1,
@@ -1845,7 +1873,7 @@ impl Game {
             let swing = if hs.kind == HostKind::Nenek && hs.p.swing_t > 0.0 { (hs.p.swing_t / 0.6).clamp(0.0, 1.0) } else { 0.0 };
             let pose = Pose {
                 yaw: hs.yaw,
-                phase: hs.anim * if hs.kind == HostKind::Bob { 2.6 } else { 4.0 },
+                phase: hs.anim * 4.0,
                 gait: hs.gait,
                 death: 0.0,
                 recoil: if hs.kind == HostKind::Nenek { (1.0 - (swing * 2.0 - 1.0).abs()).clamp(0.0, 1.0) } else { (hs.flash / 0.15).clamp(0.0, 1.0) },
@@ -1855,12 +1883,8 @@ impl Game {
                 two: false,
                 prop,
             };
-            if hs.kind == HostKind::Bob && hs.p.asleep {
-                draw_sleeping(vec3(hs.pos.x, hz, hs.pos.y), hs.yaw, d);
-            } else {
-                let armed = hs.kind == HostKind::Hunter || hs.kind == HostKind::Nenek;
-                draw_human(vec3(hs.pos.x, hz, hs.pos.y), &look, &pose, d, 1.0, true, armed);
-            }
+            let armed = hs.kind == HostKind::Hunter || hs.kind == HostKind::Nenek;
+            draw_human(feet, &look, &pose, d, 1.0, true, armed);
         }
     }
 
@@ -2160,6 +2184,9 @@ impl Game {
                 let col = if t < 10.0 && (self.time * 4.0).sin() > 0.0 { Color::new(1.0, 0.3, 0.25, 1.0) } else { Color::new(1.0, 0.75, 0.3, 1.0) };
                 text_c(&format!("POLISI TIBA {:.0} DETIK", t.ceil()), w / 2.0, h * 0.12, h * 0.05, col);
             }
+            if self.blackout() {
+                text_c(&format!("LAMPU PADAM - HANTU! {:.0} DETIK", self.host.p.awake_t.max(0.0).ceil()), w / 2.0, h * 0.12, h * 0.05, Color::new(1.0, 0.2, 0.15, 1.0));
+            }
             if hk == HostKind::Bob && self.host.p.asleep {
                 let bw = w * 0.22;
                 let (bx, by) = (w / 2.0 - bw / 2.0, h * 0.09);
@@ -2201,7 +2228,10 @@ impl Game {
                 draw_rectangle(0.0, 0.0, w, h, Color::new(1.0, 0.8, 0.3, (self.host.flash * 4.0).min(0.7)));
             }
             draw_circle(w / 2.0, h / 2.0, 3.0, Color::new(1.0, 1.0, 1.0, 0.3));
-            for s in 0..2u32 {
+            if self.host.kind == HostKind::Doll && self.host.p.frozen {
+                text_c("DILIHAT - tidak bisa bergerak", w / 2.0, h * 0.8, h * 0.045, RED);
+            }
+            for s in 0..if self.host.kind == HostKind::Hunter { 2u32 } else { 0 } {
                 let col = if s < self.host.shells { ORANGE } else { Color::new(0.3, 0.3, 0.3, 0.6) };
                 draw_rectangle(12.0 + s as f32 * 28.0, h - 70.0, 20.0, 50.0, col);
             }
@@ -2535,29 +2565,6 @@ struct Look {
     /// tuan rumah: badan besar, botak, alis lebat menutupi mata, hidung besar, kumis tebal
     host: bool,
 }
-/// Bob tidur telentang di kasur, berselimut; kepala di dekat dinding.
-fn draw_sleeping(pos: Vec3, yaw: f32, fog: f32) {
-    let k = (1.0 - fog / 15.0).clamp(0.04, 1.0);
-    let sc = |c: Color| Color::new(c.r * k, c.g * k, c.b * k, 1.0);
-    let f = vec3(yaw.cos(), 0.0, yaw.sin());
-    let r = vec3(-yaw.sin(), 0.0, yaw.cos());
-    let up = vec3(0.0, 1.0, 0.0);
-    let top = 0.52;
-    let at = |x: f32, y: f32, z: f32| pos + r * x + up * (top + y) + f * z;
-    // bantal dan kepala (z negatif = arah kepala)
-    obox(at(0.0, 0.05, -0.72), r * 0.22, up * 0.05, f * 0.15, sc(Color::new(0.9, 0.9, 0.85, 1.0)), true);
-    draw_sphere(at(0.0, 0.2, -0.7), 0.15, None, sc(Color::new(0.85, 0.62, 0.5, 1.0)));
-    obox(at(0.0, 0.3, -0.75), r * 0.1, up * 0.03, f * 0.09, sc(Color::new(0.1, 0.07, 0.05, 1.0)), true);
-    // selimut yang naik turun mengikuti napas
-    let breath = ((get_time() as f32) * 1.3).sin() * 0.012;
-    obox(at(0.0, 0.17 + breath, 0.15), r * 0.42, up * 0.15, f * 0.72, sc(Color::new(0.25, 0.32, 0.72, 1.0)), true);
-    draw_sphere(at(0.0, 0.3 + breath, -0.25), 0.26, None, sc(Color::new(0.25, 0.32, 0.72, 1.0)));
-    // kaki menyembul
-    for sg in [-1.0f32, 1.0] {
-        obox(at(sg * 0.16, 0.08, 0.98), r * 0.07, up * 0.06, f * 0.1, sc(Color::new(0.85, 0.62, 0.5, 1.0)), true);
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Pose {
     yaw: f32,
@@ -3178,6 +3185,7 @@ impl Sounds {
             Voice::build(one(audio::smash())).await,
             Voice::build(one(audio::snore())).await,
             Voice::build(one(audio::scream())).await,
+            Voice::build(one(audio::bark())).await,
         ];
         Sounds {
             voices,
@@ -3469,7 +3477,9 @@ async fn main() {
             if start {
                 level = 1;
                 pseed = plan_gen::next_seed(pseed);
-                game = Some(Game::new_level(role, n_thieves, level, pseed));
+                let mut g = Game::new_level(role, n_thieves, level, pseed);
+                g.open_shop(shop::START_MONEY);
+                game = Some(g);
                 ts = Touchy::default();
                 in_menu = false;
                 if !mobile {
@@ -3483,11 +3493,19 @@ async fn main() {
             let mut next_game: Option<Game> = None;
             if let Some(g) = game.as_mut() {
                 let inp = if mobile { read_touch(g.role, &mut ts) } else { read_pc(g.role, &mut last_mouse, &mut ts) };
-                g.update(dt, &inp);
-                for c in g.sfx.drain(..) {
-                    sounds.play(c);
+                if g.gear.open {
+                    g.shop_frame(&inp, dt);
+                    if mobile {
+                        draw_touch_ui(g.role, &ts);
+                    }
+                } else {
+                    g.update(dt, &inp);
+                    for c in g.sfx.drain(..) {
+                        sounds.play(c);
+                    }
+                    g.render(mobile, &ts);
+                    g.draw_gear();
                 }
-                g.render(mobile, &ts);
                 if inp.back {
                     to_menu = true;
                 }
@@ -3498,7 +3516,11 @@ async fn main() {
                             level += 1;
                         }
                         pseed = plan_gen::next_seed(pseed);
-                        next_game = Some(Game::new_level(role_of(g), n_thieves, level, pseed));
+                        let won = g.state == State::ThievesWin;
+                        let money = if won { g.gear.money + 400 + g.banked / 10 } else { shop::START_MONEY };
+                        let mut ng = Game::new_level(role_of(g), n_thieves, level, pseed);
+                        ng.open_shop(money);
+                        next_game = Some(ng);
                     }
                 }
             }

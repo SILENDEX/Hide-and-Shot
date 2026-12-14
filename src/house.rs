@@ -5,7 +5,7 @@ use super::*;
 use crate::tex;
 
 pub const LAMP_Z: f32 = 2.55; // tinggi bohlam di atas lantai
-const LAMP_R: f32 = 9.0; // jangkauan cahaya lampu (m)
+pub const LAMP_R: f32 = 9.0; // jangkauan cahaya lampu (m)
 const LAMP_I: f32 = 1.0;
 const AMBIENT: f32 = 0.07; // cahaya samar dari luar
 pub const HOST_EYE: f32 = 1.8; // tinggi mata tuan rumah (badannya besar)
@@ -736,23 +736,17 @@ thread_local! {
 
 pub fn draw_door(d: &Door, fog: f32, tx: Option<&tex::Tex>) {
     let gr = tx.map(|t| &t.grain);
-    let pl = tx.map(|t| &t.plaster);
     let base = d.floor as f32 * FLOOR_H;
     let c = tile_center(d.x, d.y);
     let ts = tile_size(d.x, d.y);
-    let (hw, hd) = (ts.x / 2.0, ts.y / 2.0);
+    let hd = ts.y / 2.0;
     let sh = |col: Color| shade(col, fog);
     let wood = col(0.5, 0.32, 0.17);
-    let wall = col(0.74, 0.70, 0.64);
     // tiang dinding di kiri dan kanan celah, dan dinding di atas pintu
-    let jw = (hw - DOOR_HALF) / 2.0;
     for sg in [-1.0f32, 1.0] {
-        let jx = c.x + sg * (DOOR_HALF + jw);
-        obox_t(vec3(jx, base + FLOOR_H / 2.0, c.y), vec3(jw, 0.0, 0.0), vec3(0.0, FLOOR_H / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
         // kusen kayu menempel di sisi celah
         obox_t(vec3(c.x + sg * (DOOR_HALF - 0.02), base + 1.05, c.y), vec3(0.03, 0.0, 0.0), vec3(0.0, 1.05, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
     }
-    obox_t(vec3(c.x, base + 2.1 + (FLOOR_H - 2.1) / 2.0, c.y), vec3(hw, 0.0, 0.0), vec3(0.0, (FLOOR_H - 2.1) / 2.0, 0.0), vec3(0.0, 0.0, hd), sh(wall), true, pl);
     obox_t(vec3(c.x, base + 2.08, c.y), vec3(DOOR_HALF, 0.0, 0.0), vec3(0.0, 0.03, 0.0), vec3(0.0, 0.0, hd), sh(col(0.3, 0.19, 0.1)), true, gr);
     // pintu didobrak: daun pintu terlempar menjauh, hanya kusen yang tersisa
     if d.broken {
@@ -926,26 +920,22 @@ impl Game {
     /// Cahaya lampu + bulan. Menghitungnya mahal (menelusuri garis pandang), jadi disimpan per titik
     /// dan baru dihitung ulang bila lampu pecah atau pintu dibuka / ditutup.
     fn static_light(&self, p: Vec3, f: usize, vis: Vec2) -> f32 {
-        let mut sig: u64 = 0xcbf29ce484222325;
-        let mut mix = |v: bool| sig = (sig ^ (v as u64 + 1)).wrapping_mul(0x100000001b3);
-        for l in &self.lamps {
-            mix(l.on);
-        }
-        for d in &self.world.doors {
-            mix(d.open < 0.5);
-        }
-        mix(self.front_is_open());
+        #[cfg(test)]
+        self.refresh_lights();
         let q = |v: f32| (v * 8.0).round() as i32;
         let key = (f as u8, q(p.x), q(p.y), q(p.z), q(vis.x), q(vis.y));
-        {
-            let mut c = self.light_cache.borrow_mut();
-            if c.0 != sig || c.1.len() > 40_000 {
-                c.0 = sig;
-                c.1.clear();
-            }
-            if let Some(&v) = c.1.get(&key) {
-                return v;
-            }
+        if let Some(&v) = self.light_cache.borrow().pts.get(&key) {
+            return v;
+        }
+        let b = self.compute_light(p, f, vis);
+        self.light_cache.borrow_mut().pts.insert(key, b);
+        b
+    }
+
+    /// Hitung cahaya diam di satu titik (tanpa cache).
+    pub fn compute_light(&self, p: Vec3, f: usize, vis: Vec2) -> f32 {
+        if self.blackout() {
+            return 0.04;
         }
         let mut b = AMBIENT;
         let fb = f as f32 * FLOOR_H;
@@ -958,11 +948,9 @@ impl Game {
             if d >= LAMP_R {
                 continue;
             }
-            if !los(&self.world, f, l.pos, vis) {
-                continue;
-            }
+            let seen = self.lamp_visibility(f, l.pos, vis);
             let a = 1.0 - d / LAMP_R;
-            b += LAMP_I * a * a;
+            b += LAMP_I * a * a * seen;
         }
         // cahaya bulan samar lewat jendela
         with_plan(|pl| {
@@ -978,13 +966,12 @@ impl Game {
                 }
             }
         });
-        self.light_cache.borrow_mut().1.insert(key, b);
         b
     }
 
     /// Nilai "kabut" untuk `shade()` yang setara dengan terang di titik p.
     pub fn fog_at(&self, p: Vec3, f: usize, vis: Vec2, cam: Vec3) -> f32 {
-        fog_of(self.light_at(p, f, vis, cam))
+        fog_of(self.light_at(p, f, vis, cam)).max(self.torch(p, cam))
     }
 
     /// Terang dinding: dievaluasi di sisi yang menghadap kamera.
@@ -1105,9 +1092,13 @@ impl Game {
             return;
         }
         if d.locked {
+            let ti = self.view_thief();
+            if self.role == Role::Thief && (self.thieves[ti].pos - pos).length() < 0.1 && self.start_pick(i) {
+                return;
+            }
             self.emit_noise_z(c, floor, 4, 0.0, 1.0);
             self.sfx_at(Sfx::Lock, c, floor);
-            self.say("Pintu terkunci dari dalam!", 2.0);
+            self.say("Pintu terkunci! Butuh lockpick", 2.0);
             return;
         }
         if d.target > 0.5 {
@@ -1618,8 +1609,75 @@ pub const TREES: [(f32, f32, f32); 14] = [
 ];
 
 impl Game {
+    /// Petak dinding: hanya sisi yang terbuka dan menghadap kamera, masing-masing diterangi ruangannya sendiri.
+    pub fn draw_wall(&self, vf: usize, x: i32, y: i32, cam: Vec3, tx: Option<&tex::Tex>) {
+        let base = vf as f32 * FLOOR_H;
+        let tp = tx.map(|t| &t.plaster);
+        let c = tile_center(x, y);
+        let ts = tile_size(x, y);
+        if is_window(vf, x, y) {
+            let n = window_inward(x, y);
+            let (nx, ny) = (x + n.x as i32, y + n.y as i32);
+            let st = style_at(vf, nx, ny);
+            let fg = self.wall_fog(vf, c, 1.5, cam);
+            self.draw_window(vf, x, y, fg, &st, tp, cam);
+        } else {
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                let inside = nx >= 0 && ny >= 0 && nx < MW as i32 && ny < MH as i32;
+                if inside && self.world.at(vf, nx, ny) == b'#' {
+                    continue;
+                }
+                let n = vec2(dx as f32, dy as f32);
+                let n3 = vec3(n.x, 0.0, n.y);
+                let a3 = vec3(-n.y, 0.0, n.x);
+                let (hn, ha) = if dx != 0 { (ts.x / 2.0, ts.y / 2.0) } else { (ts.y / 2.0, ts.x / 2.0) };
+                let face = vec3(c.x, base, c.y) + n3 * hn;
+                if (cam - face).dot(n3) <= 0.0 {
+                    continue;
+                }
+                let col = if inside { style_at(vf, nx, ny).wall } else { style_at(vf, x, y).wall };
+                // bayangan lembut di pertemuan dinding dengan lantai dan plafon
+                let ao = |_: f32, b: f32| {
+                    let h = b * FLOOR_H;
+                    (1.0 - 0.26 * (-h / 0.35).exp()) * (1.0 - 0.18 * (-(WALL_H - h).max(0.0) / 0.3).exp())
+                };
+                self.lit_face(vf, face - a3 * ha, a3 * (2.0 * ha), vec3(0.0, FLOOR_H, 0.0), n, col, tp, cam, &ao);
+            }
+        }
+        if (c - vec2(cam.x, cam.z)).length() < 14.0 {
+            self.draw_wall_trim(vf, x, y, tx, cam);
+        }
+    }
+
+    /// Tembok di kiri, kanan, dan atas celah pintu.
+    pub fn draw_door_wall(&self, vf: usize, x: i32, y: i32, cam: Vec3, tp: Option<&Texture2D>) {
+        let base = vf as f32 * FLOOR_H;
+        let c = tile_center(x, y);
+        let ts = tile_size(x, y);
+        let (hw, hd) = (ts.x / 2.0, ts.y / 2.0);
+        let wall = col(0.74, 0.70, 0.64);
+        let jw = hw - DOOR_HALF;
+        for sg in [-1.0f32, 1.0] {
+            let z = c.y + sg * hd;
+            if (cam.z - z) * sg <= 0.0 {
+                continue;
+            }
+            let st = style_at(vf, x, y + sg as i32);
+            let col = if room_at(vf, x, y + sg as i32).is_some() { st.wall } else { wall };
+            let n = vec2(0.0, sg);
+            let du = vec3(-sg, 0.0, 0.0);
+            for x0 in [-hw, DOOR_HALF] {
+                let o = vec3(c.x + if sg > 0.0 { x0 + jw } else { x0 }, base, z);
+                self.lit_face(vf, o, du * jw, vec3(0.0, FLOOR_H, 0.0), n, col, tp, cam, &|_, b| 1.0 - 0.26 * (-b * FLOOR_H / 0.35).exp());
+            }
+            let o = vec3(c.x + sg * DOOR_HALF, base + 2.1, z);
+            self.lit_face(vf, o, du * (2.0 * DOOR_HALF), vec3(0.0, FLOOR_H - 2.1, 0.0), n, col, tp, cam, &|_, _| 1.0);
+        }
+    }
+
     /// Dinding dengan lubang jendela: bagian bawah, atas, dua tiang, bingkai, ambang, dan tirai.
-    pub fn draw_window(&self, vf: usize, x: i32, y: i32, fg: f32, st: &RoomStyle, tp: Option<&Texture2D>) {
+    pub fn draw_window(&self, vf: usize, x: i32, y: i32, fg: f32, st: &RoomStyle, tp: Option<&Texture2D>, cam: Vec3) {
         let base = vf as f32 * FLOOR_H;
         let c = tile_center(x, y);
         let n = window_inward(x, y);
@@ -1634,10 +1692,24 @@ impl Game {
         let half = hn;
         let ph = (head - sill) / 2.0;
         let up = |h: f32| vec3(0.0, h, 0.0);
-        obox_t(ctr + up(sill / 2.0), a3 * ha, up(sill / 2.0), n3 * hn, wall, false, tp);
-        obox_t(ctr + up((head + FLOOR_H) / 2.0), a3 * ha, up((FLOOR_H - head) / 2.0), n3 * hn, wall, false, tp);
+        // inti tembok (sedikit lebih tipis) lalu permukaan bercahaya halus di kedua sisinya
+        let core = hn * 0.96;
+        obox_t(ctr + up(sill / 2.0), a3 * ha, up(sill / 2.0), n3 * core, wall, false, tp);
+        obox_t(ctr + up((head + FLOOR_H) / 2.0), a3 * ha, up((FLOOR_H - head) / 2.0), n3 * core, wall, false, tp);
         for sg in [-1.0f32, 1.0] {
-            obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * hn, wall, false, tp);
+            obox_t(ctr + a3 * (sg * 0.8) + up(sill + ph), a3 * 0.2, up(ph), n3 * core, wall, false, tp);
+        }
+        let mut pieces = vec![(-ha, 2.0 * ha, 0.0, sill), (-ha, 2.0 * ha, head, FLOOR_H - head)];
+        pieces.push((-1.0, 0.4, sill, head - sill));
+        pieces.push((0.6, 0.4, sill, head - sill));
+        for sg in [-1.0f32, 1.0] {
+            let face = ctr + n3 * (sg * hn);
+            if (cam - face).dot(n3 * sg) <= 0.0 {
+                continue;
+            }
+            for &(u0, w, y0, hh) in &pieces {
+                self.lit_face(vf, face + a3 * u0 + up(y0), a3 * w, up(hh), n * sg, st.wall, tp, cam, &|_, _| 1.0);
+            }
         }
         // bingkai kayu putih di sisi dalam
         let frame = shade(col(0.80, 0.78, 0.74), fg);
@@ -1661,7 +1733,7 @@ impl Game {
     }
 
     /// Panel bawah (kayu / keramik) dan plint pada sisi dinding yang menghadap ruangan.
-    pub fn draw_wall_trim(&self, vf: usize, x: i32, y: i32, fg: f32, tx: Option<&tex::Tex>) {
+    pub fn draw_wall_trim(&self, vf: usize, x: i32, y: i32, tx: Option<&tex::Tex>, cam: Vec3) {
         let base = vf as f32 * FLOOR_H;
         let c = tile_center(x, y);
         let gr = tx.map(|t| &t.grain);
@@ -1681,12 +1753,14 @@ impl Game {
             let (hn, ha) = if dx != 0 { (ts.x / 2.0, ts.y / 2.0) } else { (ts.y / 2.0, ts.x / 2.0) };
             let face = vec3(c.x, base, c.y) + n3 * hn;
             let up = |h: f32| vec3(0.0, h, 0.0);
+            let nn = vec2(dx as f32, dy as f32);
             if let Some((wc, wh, tiled)) = st.wain {
                 let t = if tiled { tl } else { gr };
-                obox_t(face + n3 * 0.012 + up(wh / 2.0), a3 * ha, up(wh / 2.0), n3 * 0.012, shade(wc, fg), false, t);
-                obox_t(face + n3 * 0.025 + up(wh), a3 * ha, up(0.025), n3 * 0.025, shade(st.base, fg), false, None);
+                let fo = face + n3 * 0.02 - a3 * ha;
+                self.lit_face(vf, fo, a3 * (2.0 * ha), up(wh), nn, wc, t, cam, &|_, b| 1.0 - 0.2 * (-b * wh / 0.3).exp());
+                self.lit_face(vf, fo + n3 * 0.02 + up(wh - 0.025), a3 * (2.0 * ha), up(0.05), nn, st.base, None, cam, &|_, _| 1.0);
             }
-            obox_t(face + n3 * 0.03 + up(0.07), a3 * ha, up(0.07), n3 * 0.03, shade(st.base, fg), false, None);
+            self.lit_face(vf, face + n3 * 0.045 - a3 * ha, a3 * (2.0 * ha), up(0.14), nn, st.base, None, cam, &|_, _| 0.9);
         }
     }
 
@@ -1703,13 +1777,8 @@ impl Game {
             if (ctr - vec2(cam.x, cam.z)).length() > 22.0 {
                 continue;
             }
-            let fg = self.fog_at(vec3(ctr.x, base + 0.03, ctr.y), vf, ctr, cam);
-            cube(
-                vec3(ctr.x, base + 0.012, ctr.y),
-                vec3(hx * 2.0, 0.024, hz * 2.0),
-                wv,
-                shade(Color::new(c[0], c[1], c[2], 1.0), fg),
-            );
+            let o = vec3(ctr.x - hx, base + 0.02, ctr.y - hz);
+            self.lit_face(vf, o, vec3(hx * 2.0, 0.0, 0.0), vec3(0.0, 0.0, hz * 2.0), Vec2::ZERO, Color::new(c[0], c[1], c[2], 1.0), wv, cam, &|_, _| 1.0);
         }
         // karpet panjang di tengah lorong, mengikuti lorong denah yang sedang dipakai
         for rc in with_plan(|p| p.rooms.clone()).iter().filter(|r| r.floor == vf && r.kind == RoomKind::Hall) {
@@ -1722,8 +1791,9 @@ impl Game {
                 if (p - vec2(cam.x, cam.z)).length() > 22.0 {
                     continue;
                 }
-                let fg = self.fog_at(vec3(p.x, base + 0.03, p.y), vf, p, cam);
-                cube(vec3(p.x, base + 0.012, p.y), vec3(tile_size(x, rc.y0).x, 0.024, 1.2), wv, shade(Color::new(0.33, 0.20, 0.20, 1.0), fg));
+                let w = tile_size(x, rc.y0).x;
+                let o = vec3(p.x - w / 2.0, base + 0.02, p.y - 0.6);
+                self.lit_face(vf, o, vec3(w, 0.0, 0.0), vec3(0.0, 0.0, 1.2), Vec2::ZERO, Color::new(0.33, 0.20, 0.20, 1.0), wv, cam, &|_, _| 1.0);
             }
         }
     }

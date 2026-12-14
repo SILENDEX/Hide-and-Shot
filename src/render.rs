@@ -56,6 +56,34 @@ pub fn push(tx: Option<&Texture2D>, verts: &[Vertex; 24]) {
     });
 }
 
+/// Permukaan berupa kisi (nu x nv petak) dengan warna per titik.
+pub fn grid(tx: Option<&Texture2D>, verts: &[Vertex], nu: usize, nv: usize) {
+    let key = tx.map_or(0, |t| t as *const Texture2D as usize);
+    BATCH.with(|all| {
+        let mut all = all.borrow_mut();
+        let idx = match all.iter().position(|b| b.key == key) {
+            Some(i) => i,
+            None => {
+                all.push(Batch { key, tex: tx.cloned(), v: Vec::with_capacity(3400), i: Vec::with_capacity(MAX_IDX + 36) });
+                all.len() - 1
+            }
+        };
+        let b = &mut all[idx];
+        if b.i.len() + nu * nv * 6 > MAX_IDX {
+            send(b);
+        }
+        let base = b.v.len() as u16;
+        b.v.extend_from_slice(verts);
+        let w = nu as u16 + 1;
+        for j in 0..nv as u16 {
+            for i in 0..nu as u16 {
+                let a = base + j * w + i;
+                b.i.extend_from_slice(&[a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+            }
+        }
+    });
+}
+
 /// Pengganti `draw_cube` yang ikut dikumpulkan.
 pub fn cube(c: Vec3, size: Vec3, tx: Option<&Texture2D>, col: Color) {
     let h = size * 0.5;

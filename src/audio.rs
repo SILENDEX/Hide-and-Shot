@@ -861,6 +861,25 @@ pub fn snore() -> Vec<f32> {
     finish(v, 0.45)
 }
 
+/// Gonggongan anjing: dua "guk" pendek, serak dan menurun.
+pub fn bark() -> Vec<f32> {
+    let mut r = Rng(906);
+    let mut v = buf(0.55);
+    let mut ph = 0.0f32;
+    for i in 0..v.len() {
+        let t = tm(i);
+        let u = if t < 0.25 { t } else { t - 0.25 };
+        let f = 420.0 - 900.0 * u.min(0.14);
+        ph += 2.0 * PI * f / RATE as f32;
+        let env = if u < 0.14 { (u * 90.0).min(1.0) * (1.0 - u / 0.14).powf(0.7) } else { 0.0 };
+        let x = ph.sin() + 0.6 * (2.0 * ph).sin() + 0.4 * (3.0 * ph).sin() + r.n() * 0.5;
+        v[i] = x * env;
+    }
+    lowpass(&mut v, 0.45);
+    reverb(&mut v, 0.6, 0.2);
+    finish(v, 0.8)
+}
+
 /// Bob terbangun: raungan marah (harmonik dengan getar suara dan noise napas), menanjak.
 pub fn scream() -> Vec<f32> {
     let mut r = Rng(905);

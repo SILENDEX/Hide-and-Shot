@@ -8,11 +8,15 @@ pub enum HostKind {
     Warga,
     Nenek,
     Bob,
+    Dog,
+    Ghost,
+    Doll,
 }
 
 impl HostKind {
     pub fn for_level(level: u32) -> HostKind {
-        [HostKind::Hunter, HostKind::Warga, HostKind::Nenek, HostKind::Bob][((level.max(1) - 1) % 4) as usize]
+        use HostKind::*;
+        [Hunter, Warga, Nenek, Bob, Dog, Ghost, Doll][((level.max(1) - 1) % 7) as usize]
     }
     /// Tipe tuan rumah satu babak: diacak dari benih (sama di semua pemain LAN). Benih 0 = urutan tetap (dipakai tes).
     pub fn for_stage(level: u32, seed: u32) -> HostKind {
@@ -23,7 +27,7 @@ impl HostKind {
         h ^= h >> 15;
         h = h.wrapping_mul(0x85EB_CA6B);
         h ^= h >> 13;
-        HostKind::for_level(1 + h % 4)
+        HostKind::for_level(1 + h % 7)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -31,6 +35,9 @@ impl HostKind {
             HostKind::Warga => "Warga",
             HostKind::Nenek => "Nenek",
             HostKind::Bob => "Bob",
+            HostKind::Dog => "Anjing",
+            HostKind::Ghost => "Hantu",
+            HostKind::Doll => "Boneka",
         }
     }
     pub fn blurb(self) -> &'static str {
@@ -39,6 +46,9 @@ impl HostKind {
             HostKind::Warga => "menelepon polisi (30 detik) lalu mengunci diri di kamar",
             HostKind::Nenek => "mengejar dengan sapu, tapi pelupa",
             HostKind::Bob => "tidur; kalau berisik bangun, berlari kencang, mendobrak pintu, sekali tabrak tewas",
+            HostKind::Dog => "keluar dari rumah anjing, larinya cepat, dua gigitan tewas",
+            HostKind::Ghost => "saat muncul seluruh rumah padam; jangan sampai tersentuh",
+            HostKind::Doll => "diam bila dilihat; bila tidak, berlari dan mematahkan leher",
         }
     }
 }
@@ -67,6 +77,10 @@ pub struct Persona {
     pub snore_t: f32,
     pub bed: Vec2,
     pub bed_yaw: f32,
+    pub bed_floor: usize,
+    // Anjing / Hantu: belum muncul. Boneka: sedang tergeletak.
+    pub hidden: bool,
+    pub frozen: bool,
 }
 
 pub const POLICE_DELAY: f32 = 30.0;
@@ -84,6 +98,7 @@ impl Game {
     pub fn setup_host(&mut self) {
         let kind = self.host.kind;
         self.host.p = Persona::default();
+        self.setup_guard();
         if kind == HostKind::Bob {
             // tidur di kasur kamar tidur; bila denah tak punya kasur, di titik awal tuan rumah
             let bed = with_plan(|p| p.bed);
@@ -96,12 +111,14 @@ impl Game {
                     let b = vec2(fu.back.0 as f32, fu.back.1 as f32);
                     self.host.yaw = (-b).y.atan2((-b).x);
                     self.host.p.bed = c;
+                    self.host.p.bed_floor = f;
                     self.host.p.bed_yaw = self.host.yaw;
                     self.host.p.asleep = true;
                     return;
                 }
             }
             self.host.p.bed = self.host.pos;
+            self.host.p.bed_floor = self.host.floor;
             self.host.p.bed_yaw = self.host.yaw;
             self.host.p.asleep = true;
         }
@@ -109,12 +126,12 @@ impl Game {
 
     // ---------------------------------------------------------------- alat bantu gerak
 
-    fn host_goal(&mut self, f: usize, x: i32, y: i32) {
+    pub fn host_goal(&mut self, f: usize, x: i32, y: i32) {
         self.host.field = dist_field(&self.world, f, x, y);
     }
 
     /// Berjalan mengikuti medan jarak ke tujuan; kembali true bila bergerak.
-    fn host_walk(&mut self, dt: f32, speed: f32) -> bool {
+    pub fn host_walk(&mut self, dt: f32, speed: f32) -> bool {
         let hpos = self.host.pos;
         let hf = self.host.floor;
         let (tx, ty) = tile_of(hpos);
@@ -160,7 +177,7 @@ impl Game {
     }
 
     /// Suara baru (pertama kali terdengar pada langkah ini) dengan kekerasan terjauh yang mencapai tuan rumah.
-    fn host_new_noises(&self, dt: f32, range: f32) -> Vec<(Vec2, usize, u8, f32)> {
+    pub fn host_new_noises(&self, dt: f32, range: f32) -> Vec<(Vec2, usize, u8, f32)> {
         let mut v = Vec::new();
         for n in &self.noises {
             if n.age > dt * 1.5 + 1e-3 {
@@ -228,7 +245,7 @@ impl Game {
 
     // ---------------------------------------------------------------- gerak manusia (semua tipe)
 
-    fn host_human_move(&mut self, dt: f32, inp: &Input, speed: f32) {
+    pub fn host_human_move(&mut self, dt: f32, inp: &Input, speed: f32) {
         self.host.yaw += inp.look.x;
         if self.local == 0 {
             self.pitch = (self.pitch + inp.look.y).clamp(-1.3, 1.3);
@@ -261,6 +278,9 @@ impl Game {
             HostKind::Warga => self.update_warga(dt, inp),
             HostKind::Nenek => self.update_nenek(dt, inp),
             HostKind::Bob => self.update_bob(dt, inp),
+            HostKind::Dog => self.update_dog(dt, inp),
+            HostKind::Ghost => self.update_ghost(dt, inp),
+            HostKind::Doll => self.update_doll(dt, inp),
             HostKind::Hunter => {}
         }
         let moved = (self.host.pos - prev).length();
@@ -340,7 +360,11 @@ impl Game {
             self.host_human_move(dt, inp, if self.host.p.called { 3.4 } else { 2.6 });
             if inp.fire {
                 if !self.host.p.called {
-                    self.start_call();
+                    if (0..self.thieves.len()).any(|i| self.host_sees(i, 8.0)) {
+                        self.start_call();
+                    } else {
+                        self.say("Kamu harus melihat pencurinya dulu!", 2.0);
+                    }
                 } else if let Some(rc) = self.pick_hide_room() {
                     self.lock_room_doors(rc);
                 }
@@ -352,9 +376,9 @@ impl Game {
         if !self.host.p.called {
             // belum tahu ada maling: berkeliling pelan, memperhatikan suara dan orang di depannya
             self.auto_open(hpos, hf);
-            let loud = self.host_new_noises(dt, 11.0).into_iter().any(|(_, _, k, v)| matches!(k, 1 | 2 | 3 | 5 | 6) && v > 0.25);
+            // Warga hanya menelepon bila benar-benar melihat pencuri
             let seen = (0..self.thieves.len()).any(|i| self.host_sees(i, 8.0));
-            if seen || loud {
+            if seen {
                 self.start_call();
                 return;
             }
@@ -589,6 +613,10 @@ impl Game {
         self.host.p.asleep = false;
         self.host.p.awake_t = 40.0;
         self.host.p.noise_acc = 0.0;
+        self.host.pos = self.bob_stand_spot();
+        self.host.field = Vec::new();
+        self.host.wander = None;
+        self.host.goal_t = 0.0;
         let (hp, hf) = (self.host.pos, self.host.floor);
         self.sfx_at_z(Sfx::Scream, hp, hf, 1.5);
         self.say("BOB TERBANGUN!! Lari dan bersembunyi!", 4.0);
@@ -596,7 +624,7 @@ impl Game {
 
     fn update_bob(&mut self, dt: f32, inp: &Input) {
         let (hpos, hf) = (self.host.pos, self.host.floor);
-        let noises = self.host_new_noises(dt, 22.0);
+        let noises = self.host_new_noises(dt, 30.0);
         if self.host.p.asleep {
             // dengkur dan kuping sensitif: kebisingan menumpuk sampai membangunkannya
             self.host.pos = self.host.p.bed;
@@ -607,18 +635,18 @@ impl Game {
                 self.sfx_at_z(Sfx::Snore, hpos, hf, 0.6);
             }
             let w = |k: u8| match k {
-                0 => 0.07,
-                1 => 0.5,
-                2 => 0.9,
-                3 => 0.55,
-                5 | 6 => 0.22,
-                _ => 0.15,
+                0 => 0.17,
+                1 => 0.85,
+                2 => 1.3,
+                3 => 0.9,
+                5 | 6 => 0.45,
+                _ => 0.3,
             };
             let mut add = 0.0;
             for &(_, _, k, v) in &noises {
                 add += w(k) * v;
             }
-            self.host.p.noise_acc = (self.host.p.noise_acc + add - dt * 0.12).max(0.0);
+            self.host.p.noise_acc = (self.host.p.noise_acc + add - dt * 0.012).max(0.0);
             if self.host.human {
                 if inp.fire {
                     self.bob_wake();
@@ -664,7 +692,7 @@ impl Game {
     fn bob_ai(&mut self, dt: f32, noises: &[(Vec2, usize, u8, f32)], speed: f32) {
         let (hpos, hf) = (self.host.pos, self.host.floor);
         for &(p, f, k, v) in noises {
-            if v > 0.1 && matches!(k, 0 | 1 | 2 | 3 | 5 | 6) {
+            if v > 0.03 && matches!(k, 0 | 1 | 2 | 3 | 5 | 6) {
                 self.host.p.awake_t = self.host.p.awake_t.max(26.0);
                 self.host.wander = Some((f, tile_of(p).0, tile_of(p).1));
                 self.host.goal_t = 0.0;
@@ -693,11 +721,11 @@ impl Game {
             // lelah: kembali ke kasur dan tidur lagi
             if self.host.goal_t <= 0.0 {
                 self.host.goal_t = 0.6;
-                let (x, y) = tile_of(self.host.p.bed);
-                let bf = with_plan(|p| p.bed.map_or(1, |b| b.0));
+                let (x, y) = tile_of(self.bob_stand_spot());
+                let bf = self.host.p.bed_floor;
                 self.host_goal(bf, x, y);
             }
-            if (self.host.pos - self.host.p.bed).length() < 1.3 {
+            if self.host.floor == self.host.p.bed_floor && (self.host.pos - self.host.p.bed).length() < 1.9 {
                 self.host.p.asleep = true;
                 self.host.p.noise_acc = 0.0;
                 self.host.pos = self.host.p.bed;
